@@ -1,12 +1,23 @@
 //! Tests of the drive checks and the directory operations. Those that need the
-//! real drive root are ignored by default.
+//! real drive root or registry are ignored by default.
 
-use std::fs::File;
+use std::fs::{File, OpenOptions};
+use std::io::ErrorKind;
 use std::{env, fs, process};
 
-use crate::fixture::{Fixture, pause_if_requested, run};
+use windows_sys::Win32::System::Registry::{REG_BINARY, REG_NONE};
+
+use crate::fixture::{Fixture, is_generated, pause_if_requested, run};
+use crate::record::{LINK_VALUE_NAME, Record, VALUE_NAME};
+use crate::security::PROTECTED_KEY_SDDL;
 use crate::{
-    DirectoryId, Error, SystemRoot, child_error, create, direct_volume, is_plain_file, sys, verify,
+    EntryId, Error, LEAF, SystemRoot, child_error, create, direct_volume, is_plain_file, lock, sys,
+};
+
+const RECORD: Record = Record {
+    volume: 0x0102_0304_0506_0708,
+    directory: [0xD1; 16],
+    file: [0xF1; 16],
 };
 
 #[test]
@@ -76,11 +87,43 @@ fn plain_files_and_hard_links_are_recognized() {
     fs::remove_dir(&directory).expect("remove directory");
 }
 
-fn assert_refused(fixture: &Fixture, expected: &DirectoryId) {
-    let leaf = &fixture.leaf;
+#[test]
+fn record_encoding_is_exact() {
+    let mut expected = b"SWID\x01\0\0\0\x08\x07\x06\x05\x04\x03\x02\x01".to_vec();
+    expected.extend([0xD1; 16]);
+    expected.extend([0xF1; 16]);
+    let bytes = RECORD.encode();
+    assert_eq!(bytes[..], expected);
+    assert!(Record::decode(&bytes).is_some_and(|record| record == RECORD));
+
+    for (name, at) in [("marker", 0), ("version", 4), ("version, high byte", 7)] {
+        let mut bytes = bytes;
+        bytes[at] ^= 2;
+        assert!(Record::decode(&bytes).is_none(), "{name}");
+    }
+}
+
+#[test]
+fn only_generated_names_are_fixtures() {
+    assert!(is_generated("sw2b-0123456789abcdef"));
+    for name in [
+        LEAF,
+        "",
+        "sw2b-",
+        "sw2b-0123456789abcde",
+        "sw2b-0123456789abcdef0",
+        "sw2b-0123456789ABCDEF",
+        r"sw2b-\..\0123456789a",
+        "sw2c-0123456789abcdef",
+    ] {
+        assert!(!is_generated(name), "{name:?}");
+    }
+}
+
+fn assert_refused(fixture: &Fixture, expected: &EntryId) {
+    let leaf = fixture.leaf();
     assert_eq!(create(leaf), Err(Error::AlreadyExists));
-    assert_eq!(verify(leaf, expected), Err(Error::NotProtected));
-    assert_eq!(fixture.lock(expected).err(), Some(Error::NotProtected));
+    assert_eq!(lock(leaf, expected).err(), Some(Error::NotProtected));
 }
 
 #[test]
@@ -92,44 +135,170 @@ fn system_root_is_accepted() {
 #[test]
 #[ignore = "needs elevation and creates entries at the drive root"]
 fn protects_a_real_directory() {
-    let (fixture, id) = Fixture::protected();
-    let leaf = fixture.leaf.as_str();
-    assert_eq!(verify(leaf, &id), Ok(()));
+    let fixture = Fixture::new(&[]);
+    let id = fixture.create_directory();
+    let leaf = fixture.leaf();
     assert_eq!(create(leaf), Err(Error::AlreadyExists));
     pause_if_requested(leaf);
-    assert_eq!(verify(leaf, &id), Ok(()));
 
-    let lock = fixture.lock(&id).expect("lock directory");
-    assert_eq!(lock.path(), fixture.path.trim_start_matches(r"\\?\"));
-    assert_eq!(fixture.lock(&id).err(), Some(Error::Busy));
-    assert_eq!(verify(leaf, &id), Ok(()), "verify while locked");
-    drop(lock);
+    let held = lock(leaf, &id).expect("lock directory");
+    assert_eq!(held.path, fixture.path());
+    assert_eq!(lock(leaf, &id).err(), Some(Error::Busy));
+    drop(held);
 
     // A link to a valid protected directory is still refused.
-    let (link, ()) = Fixture::new(|_, path| {
-        let path = path.trim_start_matches(r"\\?\");
-        let target = fixture.path.trim_start_matches(r"\\?\");
-        run("cmd.exe", &["/d", "/c", "mklink", "/J", path, target]);
+    let link = Fixture::new(&[]);
+    link.create_entry(|path| {
+        run(
+            "cmd.exe",
+            &["/d", "/c", "mklink", "/J", path, fixture.path()],
+        );
     });
     assert_refused(&link, &id);
     drop(link);
-    assert_eq!(verify(leaf, &id), Ok(()), "target after removing the link");
+    drop(lock(leaf, &id).expect("target after removing the link"));
 
-    let (file, ()) = Fixture::new(|_, path| {
+    let file = Fixture::new(&[]);
+    file.create_entry(|path| {
         File::create_new(path).expect("create file");
     });
     assert_refused(&file, &id);
     drop(file);
 
     // The same name with the same protection is still a different directory.
-    fs::remove_dir(&fixture.path).expect("remove directory");
-    assert_eq!(verify(leaf, &id), Err(Error::Absent));
-    assert_eq!(fixture.lock(&id).err(), Some(Error::Absent));
-    let replacement = create(leaf).expect("replace directory");
-    assert_eq!(verify(leaf, &id), Err(Error::IdentityMismatch));
-    assert_eq!(fixture.lock(&id).err(), Some(Error::IdentityMismatch));
-    assert_eq!(verify(leaf, &replacement), Ok(()));
+    fixture.remove_entry().expect("remove directory");
+    assert_eq!(lock(leaf, &id).err(), Some(Error::Absent));
+    let replacement = fixture.create_directory();
+    assert_eq!(lock(leaf, &id).err(), Some(Error::IdentityMismatch));
+    drop(lock(leaf, &replacement).expect("lock replacement"));
 
     fixture.grant_users_read(None);
     assert_refused(&fixture, &replacement);
+}
+
+#[test]
+#[ignore = "needs elevation and creates entries at the drive root and in HKLM"]
+fn publishes_a_real_record() {
+    let fixture = Fixture::new(&["database", "other"]);
+    let refused = |setup, open, name| {
+        assert_eq!(fixture.begin_setup().err(), Some(setup), "setup: {name}");
+        assert_eq!(fixture.open_recorded().err(), Some(open), "open: {name}");
+    };
+    assert_eq!(fixture.open_recorded().err(), Some(Error::RecordAbsent));
+    let setup = fixture
+        .begin_setup()
+        .expect("begin setup, which needs elevation");
+    refused(Error::AlreadyExists, Error::RecordAbsent, "during setup");
+
+    let [path, other] = ["database", "other"].map(|name| format!("{}\\{name}", setup.path()));
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(&path)
+        .expect("create file");
+    assert_eq!(setup.check_file(&file), Ok(()));
+    let published = setup.publish(file);
+    if matches!(published, Ok(()) | Err(Error::RecordUnconfirmed)) {
+        fixture.claim_record();
+    }
+    assert_eq!(published, Ok(()));
+    let state = fixture.record_state();
+
+    let open_file = || File::open(&path).expect("open file");
+    let recorded = fixture.open_recorded().expect("open by record");
+    assert_eq!(recorded.path(), fixture.path());
+    assert_eq!(recorded.check_file(&open_file()), Ok(()));
+    refused(Error::RecordExists, Error::Busy, "locked directory");
+
+    // The original stays, so its identity cannot be reused. The lock would
+    // block this rename.
+    drop(recorded);
+    fs::rename(&path, &other).expect("move file");
+    File::create_new(&path).expect("replace file");
+    let recorded = fixture.open_recorded().expect("open by record again");
+    assert_eq!(recorded.check_file(&open_file()), Err(Error::FileMismatch));
+    fixture.grant_users_read(Some("database"));
+    let unprotected = recorded.check_file(&open_file());
+    assert_eq!(unprotected, Err(Error::FileNotProtected));
+    drop(recorded);
+
+    fixture.grant_users_read(None);
+    refused(Error::RecordExists, Error::NotProtected, "permissions");
+    fixture.remove_entry().expect("remove directory");
+    refused(Error::RecordExists, Error::Absent, "missing directory");
+    fixture.create_directory();
+    refused(Error::RecordExists, Error::IdentityMismatch, "replacement");
+    // Not `assert_eq!`, which would print real identifiers.
+    assert!(fixture.record_state() == state, "the record changed");
+
+    fixture.remove_record().expect("remove record");
+    refused(Error::AlreadyExists, Error::RecordAbsent, "missing record");
+}
+
+#[test]
+#[ignore = "needs elevation and creates keys in HKLM"]
+fn refuses_unsafe_real_records() {
+    let valid = RECORD.encode();
+    let mut newer = valid;
+    newer[4] = 2;
+    let long = [valid.as_slice(), &[0]].concat();
+    let readable = format!("{PROTECTED_KEY_SDDL}(A;;KR;;;BU)");
+    let link: &[u8] = &[b'x'; 200];
+
+    type Values<'a> = &'a [(&'a str, u32, &'a [u8])];
+    let cases: [(&str, &str, Values, Error); 7] = [
+        ("empty", PROTECTED_KEY_SDDL, &[], Error::RecordIncomplete),
+        (
+            "wrong type",
+            PROTECTED_KEY_SDDL,
+            &[(VALUE_NAME, REG_NONE, &valid)],
+            Error::RecordInvalid,
+        ),
+        (
+            "short",
+            PROTECTED_KEY_SDDL,
+            &[(VALUE_NAME, REG_BINARY, &valid[1..])],
+            Error::RecordInvalid,
+        ),
+        (
+            "long",
+            PROTECTED_KEY_SDDL,
+            &[(VALUE_NAME, REG_BINARY, &long)],
+            Error::RecordInvalid,
+        ),
+        (
+            "newer",
+            PROTECTED_KEY_SDDL,
+            &[(VALUE_NAME, REG_BINARY, &newer)],
+            Error::RecordInvalid,
+        ),
+        (
+            "readable by users",
+            &readable,
+            &[(VALUE_NAME, REG_BINARY, &valid)],
+            Error::RecordInvalid,
+        ),
+        // Real links are not tested because only native calls can delete them.
+        (
+            "link target",
+            PROTECTED_KEY_SDDL,
+            &[
+                (VALUE_NAME, REG_BINARY, &valid),
+                (LINK_VALUE_NAME, REG_BINARY, link),
+            ],
+            Error::RecordInvalid,
+        ),
+    ];
+    for (name, sddl, values, expected) in cases {
+        let fixture = Fixture::new(&[]);
+        fixture.create_record(sddl, values);
+        let before = fixture.record_state();
+        assert_eq!(fixture.open_recorded().err(), Some(expected), "{name}");
+        let setup = fixture.begin_setup().err();
+        assert_eq!(setup, Some(Error::RecordExists), "{name}");
+        assert!(fixture.record_state() == before, "{name}");
+        let entry = fs::symlink_metadata(fixture.path()).map_err(|error| error.kind());
+        assert_eq!(entry.err(), Some(ErrorKind::NotFound), "{name}");
+    }
 }

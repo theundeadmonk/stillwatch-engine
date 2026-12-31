@@ -10,10 +10,14 @@ use windows_sys::Win32::Security::{
 use windows_sys::Win32::Storage::FileSystem::{
     FILE_ADD_SUBDIRECTORY, FILE_ALL_ACCESS, FILE_GENERIC_EXECUTE, FILE_GENERIC_READ,
 };
+use windows_sys::Win32::System::Registry::KEY_ALL_ACCESS;
 
 /// Owned by Administrators, with inheritance from the parent blocked and
 /// inheritable full control for SYSTEM and Administrators only.
 pub const PROTECTED_SDDL: &str = "O:BAD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)";
+
+/// The same for a registry key, except that nothing is inheritable.
+pub const PROTECTED_KEY_SDDL: &str = "O:BAD:P(A;;KA;;;SY)(A;;KA;;;BA)";
 
 const SYSTEM: &[u32] = &[18];
 const ADMINISTRATORS: &[u32] = &[32, 544];
@@ -54,7 +58,16 @@ pub fn is_protected(descriptor: &[u8]) -> bool {
     Descriptor::parse(descriptor).is_some_and(|descriptor| {
         descriptor.blocks_inheritance
             && descriptor.owner.is(ADMINISTRATORS)
-            && descriptor.is_private(OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
+            && descriptor.is_private(OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE, FILE_ALL_ACCESS)
+    })
+}
+
+/// Whether the descriptor is exactly what [`PROTECTED_KEY_SDDL`] produces.
+pub fn is_protected_key(descriptor: &[u8]) -> bool {
+    Descriptor::parse(descriptor).is_some_and(|descriptor| {
+        descriptor.blocks_inheritance
+            && descriptor.owner.is(ADMINISTRATORS)
+            && descriptor.is_private(0, KEY_ALL_ACCESS)
     })
 }
 
@@ -67,7 +80,7 @@ pub fn is_protected_file(descriptor: &[u8]) -> bool {
     Descriptor::parse(descriptor).is_some_and(|descriptor| {
         !descriptor.blocks_inheritance
             && (descriptor.owner.is(ADMINISTRATORS) || descriptor.owner.is(SYSTEM))
-            && descriptor.is_private(INHERITED_ACE)
+            && descriptor.is_private(INHERITED_ACE, FILE_ALL_ACCESS)
     })
 }
 
@@ -92,14 +105,14 @@ impl<'a> Descriptor<'a> {
         })
     }
 
-    /// Whether the rules are full control for SYSTEM, then for Administrators,
+    /// Whether the rules allow this access to SYSTEM, then to Administrators,
     /// each with exactly these flags, and nothing else.
-    fn is_private(&self, flags: u32) -> bool {
-        let is_full_control = |rule: &Rule, sid| {
-            rule.allows && rule.flags == flags && rule.mask == FILE_ALL_ACCESS && rule.sid.is(sid)
+    fn is_private(&self, flags: u32, access: u32) -> bool {
+        let is_expected = |rule: &Rule, sid| {
+            rule.allows && rule.flags == flags && rule.mask == access && rule.sid.is(sid)
         };
         matches!(&self.rules[..], [first, second]
-            if is_full_control(first, SYSTEM) && is_full_control(second, ADMINISTRATORS))
+            if is_expected(first, SYSTEM) && is_expected(second, ADMINISTRATORS))
     }
 }
 
@@ -253,6 +266,28 @@ mod tests {
         ];
         for (name, sddl) in refused {
             assert!(!is_protected_file(&descriptor(sddl)), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_the_exact_key_descriptor_is_accepted() {
+        assert!(is_protected_key(&descriptor(PROTECTED_KEY_SDDL)));
+
+        let refused = [
+            ("directory", PROTECTED_SDDL),
+            ("wrong owner", "O:SYD:P(A;;KA;;;SY)(A;;KA;;;BA)"),
+            ("unprotected", "O:BAD:(A;;KA;;;SY)(A;;KA;;;BA)"),
+            ("null DACL", "O:BAD:PNO_ACCESS_CONTROL"),
+            ("missing rule", "O:BAD:P(A;;KA;;;SY)"),
+            ("wrong order", "O:BAD:P(A;;KA;;;BA)(A;;KA;;;SY)"),
+            ("inheritable", "O:BAD:P(A;CI;KA;;;SY)(A;CI;KA;;;BA)"),
+            ("inherited", "O:BAD:P(A;ID;KA;;;SY)(A;ID;KA;;;BA)"),
+            ("less access", "O:BAD:P(A;;KA;;;SY)(A;;KR;;;BA)"),
+            ("deny rule", "O:BAD:P(D;;KA;;;SY)(A;;KA;;;BA)"),
+            ("extra grant", "O:BAD:P(A;;KA;;;SY)(A;;KA;;;BA)(A;;KR;;;BU)"),
+        ];
+        for (name, sddl) in refused {
+            assert!(!is_protected_key(&descriptor(sddl)), "{name}");
         }
     }
 

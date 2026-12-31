@@ -1,30 +1,59 @@
-//! Creates, verifies or locks the protected directory that holds Stillwatch data.
+//! Creates and locks the protected directory that holds Stillwatch data, and
+//! remembers it together with its database file.
 //!
 //! The directory is always `StillwatchData` at the root of the drive that
 //! Windows runs from. Its DACL grants access only to SYSTEM and Administrators,
 //! but other users may see its name when listing the drive root. No function
-//! accepts a path.
+//! accepts a path or a name.
+//!
+//! # Identity record
+//!
+//! Setup ends by writing one registry value, `Identity` in the new key
+//! `HKLM\SOFTWARE\StillwatchData`. It holds the volume and the file system's
+//! identities of the directory and the file. The key has the same owner and
+//! grants as the directory. [`open_recorded`] needs nothing else, so it works in
+//! a later process. The record is written once and never updated or deleted.
 //!
 //! # Caller obligations
 //!
 //! Call these functions only from trusted, elevated setup or maintenance code
-//! that is not impersonating another user. Drive letters must not be remapped
-//! and no other privileged program may change the directory or the drive root
-//! during a call.
+//! that is not impersonating another user. Drive letters must not be remapped,
+//! and the process must see the normal machine registry, without overrides or
+//! redirection. `HKLM\SOFTWARE` must have its usual protection. This is not
+//! checked. No other privileged program may change the directory, the drive
+//! root or the record during a call.
+//!
+//! Use [`begin_setup`] only for a known first installation. Finding no record
+//! and no directory does not prove that there never were any.
+//!
+//! # Concurrency
+//!
+//! Nothing waits. Creating the directory decides which of two simultaneous
+//! setups continues, and the other reports [`Error::AlreadyExists`] or
+//! [`Error::RecordExists`]. Until setup has finished, [`open_recorded`] can
+//! report [`Error::RecordAbsent`], [`Error::RecordIncomplete`] or
+//! [`Error::Busy`]. Both functions check the record first, so its problems hide
+//! those of the directory.
 //!
 //! # Limits
 //!
-//! Each check describes one moment. [`create_new`] and [`verify_existing`] keep
-//! no handle, so later use of the directory needs [`lock_existing`]. Success
-//! does not authenticate the contents or rule out earlier or offline tampering,
-//! and nothing here defends against an administrator or SYSTEM.
-//!
-//! A [`DirectoryId`] exists only in memory. Nothing stores one yet, so a
-//! directory can be reopened only by the process that created it.
-//!
-//! Any user who can add folders to the drive root can take the name first.
-//! That blocks setup, but the existing entry is never adopted, repaired or
-//! deleted.
+//! - Each check describes one moment. Success does not authenticate the
+//!   contents or rule out earlier or offline tampering, and nothing here defends
+//!   against an administrator or SYSTEM.
+//! - The record tells the original entries from replacements. It does not notice
+//!   edits made in place or an older version restored over the same file.
+//!   Windows can reuse an identity after the entry is deleted.
+//! - Failed or interrupted setup leaves whatever it had created, possibly even a
+//!   usable record. Later calls never adopt, repair or delete the rest, so it
+//!   needs manual attention.
+//! - The registry and the disk are not updated together. Windows writes registry
+//!   changes to disk a little later, so losing power soon after setup can lose
+//!   the record but keep the directory.
+//! - System Restore, a backup or a disk copy can bring back only one of the two,
+//!   or give the entries new identities. Both are then refused.
+//! - Any user who can add folders to the drive root can take the name first.
+//!   That blocks setup, but the existing entry is never adopted, repaired or
+//!   deleted.
 
 #![deny(unsafe_code)]
 #![warn(clippy::undocumented_unsafe_blocks)]
@@ -34,6 +63,7 @@ compile_error!("stillwatch-directory supports only 64-bit Windows");
 
 #[cfg(any(test, feature = "test-fixture"))]
 pub mod fixture;
+mod record;
 mod security;
 #[allow(unsafe_code)]
 mod sys;
@@ -48,21 +78,21 @@ use std::os::windows::fs::MetadataExt;
 use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SHARING_VIOLATION};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
+use record::Record;
+
+/// The name of both the directory and the registry key.
 const LEAF: &str = "StillwatchData";
 
-/// Identifies one directory on one volume.
-///
-/// It tells a directory from its replacement, but it is not a credential.
-/// Windows can reuse an identity after the directory is deleted.
-#[derive(Clone, PartialEq, Eq)]
-pub struct DirectoryId {
+/// Identifies one file or directory on one volume.
+#[derive(PartialEq, Eq)]
+struct EntryId {
     volume: u64,
     file: [u8; 16],
 }
 
-impl fmt::Debug for DirectoryId {
+impl fmt::Debug for EntryId {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str("DirectoryId(..)")
+        f.write_str("EntryId(..)")
     }
 }
 
@@ -83,10 +113,30 @@ pub enum Error {
     /// The entry is not a plain directory with exactly the expected owner and
     /// permissions.
     NotProtected,
-    /// The directory is protected but is not the expected one.
+    /// The directory is protected but is not the recorded one.
     IdentityMismatch,
-    /// Another handle, such as another [`DirectoryLock`], is in the way.
+    /// Another handle, such as another [`Setup`] or [`RecordedDirectory`], is in
+    /// the way.
     Busy,
+    /// The file is not a regular file on this volume with one name and exactly
+    /// the owner and permissions that new files in the directory get.
+    FileNotProtected,
+    /// The file is protected but is not the recorded one.
+    FileMismatch,
+    /// There is no identity record.
+    RecordAbsent,
+    /// Setup found an existing identity record, or anything else with its name.
+    /// It was left in place.
+    RecordExists,
+    /// The record's key exists but holds no identity, as interrupted setup can
+    /// leave it.
+    RecordIncomplete,
+    /// The record is a link, is not protected as expected or has contents that
+    /// this build does not support.
+    RecordInvalid,
+    /// The record's key was created but the record could not be written or
+    /// confirmed. It was left in place, and may even be usable.
+    RecordUnconfirmed,
     /// Any other Windows failure, with its error code if it has one.
     Windows(Option<i32>),
 }
@@ -102,6 +152,13 @@ impl fmt::Display for Error {
             Self::NotProtected => "the directory is not protected as expected",
             Self::IdentityMismatch => "the directory is not the expected one",
             Self::Busy => "the protected directory is in use",
+            Self::FileNotProtected => "the file is not protected as expected",
+            Self::FileMismatch => "the file is not the expected one",
+            Self::RecordAbsent => "the identity record does not exist",
+            Self::RecordExists => "the identity record's name is already in use",
+            Self::RecordIncomplete => "the identity record is incomplete",
+            Self::RecordInvalid => "the identity record is unsafe or unsupported",
+            Self::RecordUnconfirmed => "the identity record was created but could not be confirmed",
             Self::Windows(Some(code)) => return write!(f, "Windows failure {code}"),
             Self::Windows(None) => "Windows failure",
         })
@@ -110,30 +167,85 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Creates the protected directory, refusing to touch an existing entry.
+/// Creates and locks the protected directory, refusing to continue if it or its
+/// identity record exists.
 ///
-/// The caller must meet the [caller obligations](crate#caller-obligations).
-/// The drive root is checked before anything is created.
-pub fn create_new() -> Result<DirectoryId, Error> {
-    create(LEAF)
+/// The caller must meet the [caller obligations](crate#caller-obligations) until
+/// the result is dropped. The record's name and the drive root are checked
+/// before anything is created.
+pub fn begin_setup() -> Result<Setup, Error> {
+    set_up(LEAF)
 }
 
-/// Checks that the directory is still the `expected` one and still protected,
-/// without changing it.
+/// Reads the identity record, then checks and locks the directory it names,
+/// without changing either.
 ///
-/// The caller must meet the [caller obligations](crate#caller-obligations).
-/// The drive root is checked as well.
-pub fn verify_existing(expected: &DirectoryId) -> Result<(), Error> {
-    verify(LEAF, expected)
+/// The caller must meet the [caller obligations](crate#caller-obligations) until
+/// the result is dropped. The drive root is checked as well.
+pub fn open_recorded() -> Result<RecordedDirectory, Error> {
+    open_by_record(LEAF)
 }
 
-/// Checks the directory as [`verify_existing`] does, then keeps that same
-/// directory open and locked until the result is dropped.
+/// A directory that was just created, held locked, with no identity record yet.
 ///
-/// The caller must meet the [caller obligations](crate#caller-obligations)
-/// until then. This never waits for another lock.
-pub fn lock_existing(expected: &DirectoryId) -> Result<DirectoryLock, Error> {
-    lock(LEAF, expected)
+/// Dropping this abandons setup and leaves the directory in place.
+pub struct Setup {
+    leaf: String,
+    directory: DirectoryLock,
+}
+
+impl Setup {
+    /// The directory's ordinary `X:\name` path, valid while this is held.
+    pub fn path(&self) -> &str {
+        &self.directory.path
+    }
+
+    /// Checks that an open file is protected as new files in the directory are.
+    ///
+    /// `file` needs read access. This does not check which directory holds it.
+    pub fn check_file(&self, file: &File) -> Result<(), Error> {
+        self.directory.protected_file_id(file).map(drop)
+    }
+
+    /// Checks the file again, then records it and the directory for
+    /// [`open_recorded`]. This is the last step of setup, once the file's
+    /// contents are complete.
+    ///
+    /// `file` must be the handle that has been open since the file was created
+    /// in this directory. It is closed before the directory is unlocked.
+    pub fn publish(self, file: File) -> Result<(), Error> {
+        let directory = &self.directory.id;
+        let record = Record {
+            volume: directory.volume,
+            directory: directory.file,
+            file: self.directory.protected_file_id(&file)?.file,
+        };
+        record::publish(&self.leaf, &record)
+    }
+}
+
+/// The recorded directory, held locked.
+pub struct RecordedDirectory {
+    directory: DirectoryLock,
+    file: EntryId,
+}
+
+impl RecordedDirectory {
+    /// The directory's ordinary `X:\name` path, valid while this is held.
+    pub fn path(&self) -> &str {
+        &self.directory.path
+    }
+
+    /// Checks that an open file is still protected and is the recorded one.
+    ///
+    /// `file` needs read access. Call this before trusting anything in it.
+    pub fn check_file(&self, file: &File) -> Result<(), Error> {
+        if self.directory.protected_file_id(file)? == self.file {
+            Ok(())
+        } else {
+            Err(Error::FileMismatch)
+        }
+    }
 }
 
 /// The checked directory, held open.
@@ -142,31 +254,49 @@ pub fn lock_existing(expected: &DirectoryId) -> Result<DirectoryLock, Error> {
 /// ordinary attempts to rename or delete the directory. This is file sharing,
 /// not a barrier: it does not stop handles opened only for attributes, changes
 /// to the entries inside, or a privileged program set on getting around it.
-pub struct DirectoryLock {
+struct DirectoryLock {
     path: String,
+    id: EntryId,
     _handle: File,
-    root: SystemRoot,
+    _root: SystemRoot,
 }
 
 impl DirectoryLock {
-    /// The directory's ordinary `X:\name` path, valid while the lock is held.
-    pub fn path(&self) -> &str {
-        &self.path
-    }
-
-    /// Whether an open file is a regular file on this volume with one name and
-    /// exactly the owner and permissions that new files in the directory get.
-    ///
-    /// `file` needs read access. This does not check which directory holds it.
-    pub fn is_protected_file(&self, file: &File) -> Result<bool, Error> {
-        Ok(is_plain_file(file)?
+    fn protected_file_id(&self, file: &File) -> Result<EntryId, Error> {
+        let id = sys::entry_id(file)?;
+        if is_plain_file(file)?
             && sys::link_count(file)? == 1
-            && sys::directory_id(file)?.volume == self.root.volume
-            && security::is_protected_file(sys::security_descriptor(file)?.bytes()))
+            && id.volume == self.id.volume
+            && security::is_protected_file(sys::security_descriptor(file)?.bytes())
+        {
+            Ok(id)
+        } else {
+            Err(Error::FileNotProtected)
+        }
     }
 }
 
-fn create(leaf: &str) -> Result<DirectoryId, Error> {
+/// Fails with [`Error::CreatedUnverified`] whenever this call created the
+/// directory but could not lock it.
+fn set_up(leaf: &str) -> Result<Setup, Error> {
+    record::require_absent(leaf)?;
+    let id = create(leaf)?;
+    let directory = lock(leaf, &id).map_err(|_| Error::CreatedUnverified)?;
+    Ok(Setup {
+        leaf: leaf.to_owned(),
+        directory,
+    })
+}
+
+fn open_by_record(leaf: &str) -> Result<RecordedDirectory, Error> {
+    let record = record::read(leaf)?;
+    Ok(RecordedDirectory {
+        directory: lock(leaf, &record.directory())?,
+        file: record.file(),
+    })
+}
+
+fn create(leaf: &str) -> Result<EntryId, Error> {
     let root = SystemRoot::open()?;
     sys::create_directory(&root.child(leaf), security::PROTECTED_SDDL).map_err(
         |error| match error {
@@ -179,24 +309,18 @@ fn create(leaf: &str) -> Result<DirectoryId, Error> {
     root.inspect(leaf).map_err(|_| Error::CreatedUnverified)
 }
 
-fn verify(leaf: &str, expected: &DirectoryId) -> Result<(), Error> {
-    if SystemRoot::open()?.inspect(leaf)? == *expected {
-        Ok(())
-    } else {
-        Err(Error::IdentityMismatch)
-    }
-}
-
-fn lock(leaf: &str, expected: &DirectoryId) -> Result<DirectoryLock, Error> {
+fn lock(leaf: &str, expected: &EntryId) -> Result<DirectoryLock, Error> {
     let root = SystemRoot::open()?;
     let handle = sys::open_locked(&root.child(leaf)).map_err(child_error)?;
-    if root.check(&handle)? != *expected {
+    let id = root.check(&handle)?;
+    if id != *expected {
         return Err(Error::IdentityMismatch);
     }
     Ok(DirectoryLock {
         path: format!("{}{leaf}", root.drive),
+        id,
         _handle: handle,
-        root,
+        _root: root,
     })
 }
 
@@ -234,7 +358,7 @@ impl SystemRoot {
         }
         Ok(Self {
             drive: drive.to_owned(),
-            volume: sys::directory_id(&handle)?.volume,
+            volume: sys::entry_id(&handle)?.volume,
             _handle: handle,
         })
     }
@@ -244,12 +368,12 @@ impl SystemRoot {
     }
 
     /// Checks the entry itself, never the target of a link.
-    fn inspect(&self, leaf: &str) -> Result<DirectoryId, Error> {
+    fn inspect(&self, leaf: &str) -> Result<EntryId, Error> {
         self.check(&sys::open(&self.child(leaf)).map_err(child_error)?)
     }
 
-    fn check(&self, handle: &File) -> Result<DirectoryId, Error> {
-        let id = sys::directory_id(handle)?;
+    fn check(&self, handle: &File) -> Result<EntryId, Error> {
+        let id = sys::entry_id(handle)?;
         if is_plain_directory(handle)?
             && id.volume == self.volume
             && security::is_protected(sys::security_descriptor(handle)?.bytes())

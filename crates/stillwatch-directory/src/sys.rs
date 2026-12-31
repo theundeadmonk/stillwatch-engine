@@ -7,10 +7,12 @@ use std::os::windows::io::AsRawHandle;
 use std::ptr::null_mut;
 use std::slice;
 
-use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree, MAX_PATH};
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_SUCCESS, HANDLE, LocalFree, MAX_PATH,
+};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, GetSecurityInfo, SDDL_REVISION_1,
-    SE_FILE_OBJECT,
+    SE_FILE_OBJECT, SE_OBJECT_TYPE, SE_REGISTRY_KEY,
 };
 use windows_sys::Win32::Security::{
     DACL_SECURITY_INFORMATION, GetSecurityDescriptorControl, GetSecurityDescriptorLength,
@@ -23,9 +25,15 @@ use windows_sys::Win32::Storage::FileSystem::{
     GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
     QueryDosDeviceW, READ_CONTROL, VOLUME_NAME_NT,
 };
+pub use windows_sys::Win32::System::Registry::REG_BINARY;
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_CREATED_NEW_KEY, REG_NONE,
+    REG_OPTION_NON_VOLATILE, REG_OPTION_OPEN_LINK, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
+    RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+};
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
-use crate::{DirectoryId, Error, windows_error};
+use crate::{EntryId, Error, windows_error};
 
 // Defined here to avoid enabling two large windows-sys features.
 const DRIVE_FIXED: u32 = 3;
@@ -106,7 +114,7 @@ pub fn is_ntfs_with_acls(file: &File) -> Result<bool, Error> {
     Ok(name.starts_with(&wide("NTFS")) && flags & FILE_PERSISTENT_ACLS != 0)
 }
 
-pub fn directory_id(file: &File) -> Result<DirectoryId, Error> {
+pub fn entry_id(file: &File) -> Result<EntryId, Error> {
     let mut info = FILE_ID_INFO::default();
     // SAFETY: the handle is open, and `info` is writable and has the type and
     // size that `FileIdInfo` requires.
@@ -121,7 +129,7 @@ pub fn directory_id(file: &File) -> Result<DirectoryId, Error> {
     if succeeded == 0 {
         return Err(last_error());
     }
-    Ok(DirectoryId {
+    Ok(EntryId {
         volume: info.VolumeSerialNumber,
         file: info.FileId.Identifier,
     })
@@ -141,11 +149,7 @@ pub fn link_count(file: &File) -> Result<u32, Error> {
 pub fn create_directory(path: &str, sddl: &str) -> Result<(), Error> {
     let path = wide(path);
     let descriptor = LocalDescriptor::from_sddl(sddl)?;
-    let attributes = SECURITY_ATTRIBUTES {
-        nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
-        lpSecurityDescriptor: descriptor.0,
-        bInheritHandle: 0,
-    };
+    let attributes = descriptor.attributes();
     // SAFETY: `path` is NUL-terminated, and it, `attributes` and the valid
     // `descriptor` all outlive the call.
     if unsafe { CreateDirectoryW(path.as_ptr(), &attributes) } == 0 {
@@ -156,13 +160,21 @@ pub fn create_directory(path: &str, sddl: &str) -> Result<(), Error> {
 
 /// Reads the owner and access list of an open file.
 pub fn security_descriptor(file: &File) -> Result<LocalDescriptor, Error> {
+    // SAFETY: the handle is an open file.
+    unsafe { owner_and_dacl(file.as_raw_handle(), SE_FILE_OBJECT) }
+}
+
+/// # Safety
+///
+/// `handle` must be open and of the given `kind`.
+unsafe fn owner_and_dacl(handle: HANDLE, kind: SE_OBJECT_TYPE) -> Result<LocalDescriptor, Error> {
     let mut descriptor = null_mut();
-    // SAFETY: the handle is open with `READ_CONTROL`, `descriptor` is writable,
-    // and the null outputs are optional.
+    // SAFETY: the caller supplies a matching open handle, `descriptor` is
+    // writable, and the null outputs are optional.
     let code = unsafe {
         GetSecurityInfo(
-            file.as_raw_handle(),
-            SE_FILE_OBJECT,
+            handle,
+            kind,
             OWNER_SECURITY_INFORMATION | DACL_SECURITY_INFORMATION,
             null_mut(),
             null_mut(),
@@ -171,10 +183,154 @@ pub fn security_descriptor(file: &File) -> Result<LocalDescriptor, Error> {
             &mut descriptor,
         )
     };
-    if code != ERROR_SUCCESS {
-        return Err(Error::Windows(Some(code.cast_signed())));
-    }
+    check(code)?;
     Ok(LocalDescriptor(descriptor))
+}
+
+/// What a query for one exact value found. Not `Debug`, because the data can
+/// identify a real volume and its files.
+#[derive(PartialEq, Eq)]
+pub enum Value<const N: usize> {
+    Absent,
+    /// Binary data of exactly the expected length.
+    Exact([u8; N]),
+    /// Another type or length.
+    Other,
+}
+
+/// An open key directly under `HKLM\SOFTWARE`, closed on drop.
+///
+/// Only 64-bit builds exist, so this is always the native registry view.
+pub struct Key(HKEY);
+
+impl Key {
+    /// Opens an existing key itself, even if it is a link, only for reading.
+    /// Gives `None` only if `SOFTWARE` was opened and has no such key.
+    pub fn open(leaf: &str) -> Result<Option<Self>, Error> {
+        let software = Self::software()?;
+        let access = KEY_QUERY_VALUE | READ_CONTROL;
+        // SAFETY: `software` is open during the call.
+        match unsafe { Self::open_child(software.0, leaf, REG_OPTION_OPEN_LINK, access) } {
+            Ok(key) => Ok(Some(key)),
+            Err(ERROR_FILE_NOT_FOUND) => Ok(None),
+            Err(code) => Err(code_error(code)),
+        }
+    }
+
+    /// Creates a key that has the given security from the start and survives a
+    /// restart. Gives `None` if the key exists, which leaves it unchanged.
+    pub fn create(leaf: &str, sddl: &str) -> Result<Option<Self>, Error> {
+        let software = Self::software()?;
+        let leaf = wide(leaf);
+        let descriptor = LocalDescriptor::from_sddl(sddl)?;
+        let attributes = descriptor.attributes();
+        let (mut key, mut disposition) = (null_mut(), 0);
+        // SAFETY: `software` is open, `leaf` is NUL-terminated, it, `attributes`
+        // and the valid `descriptor` outlive the call, both outputs are
+        // writable, and the class is optional.
+        let code = unsafe {
+            RegCreateKeyExW(
+                software.0,
+                leaf.as_ptr(),
+                0,
+                null_mut(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_QUERY_VALUE | KEY_SET_VALUE | READ_CONTROL,
+                &attributes,
+                &mut key,
+                &mut disposition,
+            )
+        };
+        check(code)?;
+        let key = Self(key);
+        Ok((disposition == REG_CREATED_NEW_KEY).then_some(key))
+    }
+
+    /// Windows checks access to children against their own security, or the
+    /// parent's when creating one, so this handle needs few rights.
+    fn software() -> Result<Self, Error> {
+        // SAFETY: the predefined key is always open.
+        unsafe { Self::open_child(HKEY_LOCAL_MACHINE, "SOFTWARE", 0, KEY_QUERY_VALUE) }
+            .map_err(code_error)
+    }
+
+    /// Gives the Windows error code on failure.
+    ///
+    /// # Safety
+    ///
+    /// `parent` must be an open key.
+    unsafe fn open_child(parent: HKEY, name: &str, options: u32, access: u32) -> Result<Self, u32> {
+        let name = wide(name);
+        let mut key = null_mut();
+        // SAFETY: the caller supplies an open key, `name` is NUL-terminated and
+        // outlives the call, and `key` is writable.
+        match unsafe { RegOpenKeyExW(parent, name.as_ptr(), options, access, &mut key) } {
+            ERROR_SUCCESS => Ok(Self(key)),
+            code => Err(code),
+        }
+    }
+
+    /// Reads the owner and access list.
+    pub fn security_descriptor(&self) -> Result<LocalDescriptor, Error> {
+        // SAFETY: the handle is an open registry key.
+        unsafe { owner_and_dacl(self.0, SE_REGISTRY_KEY) }
+    }
+
+    /// Queries a value once. Larger data is never read.
+    pub fn value<const N: usize>(&self, name: &str) -> Result<Value<N>, Error> {
+        let name = wide(name);
+        let (mut kind, mut data, mut length) = (0, [0; N], N as u32);
+        // SAFETY: the key is open, `name` is NUL-terminated and outlives the
+        // call, the outputs are writable, and `length` matches `data`.
+        let code = unsafe {
+            RegQueryValueExW(
+                self.0,
+                name.as_ptr(),
+                null_mut(),
+                &mut kind,
+                data.as_mut_ptr(),
+                &mut length,
+            )
+        };
+        match code {
+            ERROR_SUCCESS if kind == REG_BINARY && length as usize == N => Ok(Value::Exact(data)),
+            ERROR_SUCCESS | ERROR_MORE_DATA => Ok(Value::Other),
+            ERROR_FILE_NOT_FOUND => Ok(Value::Absent),
+            code => Err(code_error(code)),
+        }
+    }
+
+    /// Writes a value. Only a key from [`Key::create`] allows this. Panics for
+    /// a type other than `REG_BINARY` and `REG_NONE`.
+    pub fn set_value(&self, name: &str, kind: REG_VALUE_TYPE, data: &[u8]) -> Result<(), Error> {
+        assert!(matches!(kind, REG_BINARY | REG_NONE), "unsupported type");
+        let name = wide(name);
+        let length = u32::try_from(data.len()).map_err(|_| Error::Windows(None))?;
+        // SAFETY: the key is open, `name` is NUL-terminated, `length` matches
+        // `data`, and both outlive the call. The type is not a string, which
+        // would need a terminator in `data`.
+        check(unsafe { RegSetValueExW(self.0, name.as_ptr(), 0, kind, data.as_ptr(), length) })
+    }
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        // SAFETY: `self` owns this open key and closes it once.
+        unsafe { RegCloseKey(self.0) };
+    }
+}
+
+/// Deletes a disposable key under `HKLM\SOFTWARE`. Windows refuses if it has
+/// subkeys.
+#[cfg(any(test, feature = "test-fixture"))]
+pub fn delete_key(leaf: &str) -> Result<(), Error> {
+    use windows_sys::Win32::System::Registry::{KEY_WOW64_64KEY, RegDeleteKeyExW};
+
+    let software = Key::software()?;
+    let leaf = wide(leaf);
+    // SAFETY: `software` is open, and `leaf` is NUL-terminated and outlives the
+    // call.
+    check(unsafe { RegDeleteKeyExW(software.0, leaf.as_ptr(), KEY_WOW64_64KEY, 0) })
 }
 
 /// Owns a valid security descriptor that Windows allocated with `LocalAlloc`.
@@ -198,6 +354,15 @@ impl LocalDescriptor {
             return Err(last_error());
         }
         Ok(Self(descriptor))
+    }
+
+    /// For creating an object with this security. Valid only while `self` lives.
+    fn attributes(&self) -> SECURITY_ATTRIBUTES {
+        SECURITY_ATTRIBUTES {
+            nLength: size_of::<SECURITY_ATTRIBUTES>() as u32,
+            lpSecurityDescriptor: self.0,
+            bInheritHandle: 0,
+        }
     }
 
     /// The self-relative bytes. An absolute descriptor is not contiguous, so it
@@ -242,6 +407,17 @@ fn read_string(read: impl FnOnce(*mut u16, u32) -> u32) -> Result<String, Error>
 
 fn wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+fn check(code: u32) -> Result<(), Error> {
+    match code {
+        ERROR_SUCCESS => Ok(()),
+        code => Err(code_error(code)),
+    }
+}
+
+fn code_error(code: u32) -> Error {
+    Error::Windows(Some(code.cast_signed()))
 }
 
 fn last_error() -> Error {

@@ -17,10 +17,11 @@ use windows_sys::Win32::Security::{
     OWNER_SECURITY_INFORMATION, PSECURITY_DESCRIPTOR, SE_SELF_RELATIVE, SECURITY_ATTRIBUTES,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateDirectoryW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO,
-    FILE_READ_ATTRIBUTES, FileIdInfo, GetDriveTypeW, GetFileInformationByHandleEx,
-    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, QueryDosDeviceW, READ_CONTROL,
-    VOLUME_NAME_NT,
+    BY_HANDLE_FILE_INFORMATION, CreateDirectoryW, FILE_ADD_FILE, FILE_FLAG_BACKUP_SEMANTICS,
+    FILE_FLAG_OPEN_REPARSE_POINT, FILE_ID_INFO, FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
+    FILE_SHARE_READ, FileIdInfo, GetDriveTypeW, GetFileInformationByHandle,
+    GetFileInformationByHandleEx, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW,
+    QueryDosDeviceW, READ_CONTROL, VOLUME_NAME_NT,
 };
 use windows_sys::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
 
@@ -35,6 +36,20 @@ const FILE_PERSISTENT_ACLS: u32 = 8;
 pub fn open(path: &str) -> io::Result<File> {
     OpenOptions::new()
         .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
+        .open(path)
+}
+
+/// Opens like [`open`], and fails with a sharing violation while another such
+/// handle is open.
+///
+/// Windows ignores sharing for handles that reach only attributes and security,
+/// so this also asks to list and add files, but shares only reading. That
+/// conflicts with itself and with any handle that could delete or rename.
+pub fn open_locked(path: &str) -> io::Result<File> {
+    OpenOptions::new()
+        .access_mode(READ_CONTROL | FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY | FILE_ADD_FILE)
+        .share_mode(FILE_SHARE_READ)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT)
         .open(path)
 }
@@ -110,6 +125,16 @@ pub fn directory_id(file: &File) -> Result<DirectoryId, Error> {
         volume: info.VolumeSerialNumber,
         file: info.FileId.Identifier,
     })
+}
+
+/// How many names, or hard links, an open file has.
+pub fn link_count(file: &File) -> Result<u32, Error> {
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    // SAFETY: the handle is open, and `info` is writable.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } == 0 {
+        return Err(last_error());
+    }
+    Ok(info.nNumberOfLinks)
 }
 
 /// Creates a directory that has the given security from the start.

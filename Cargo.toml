@@ -1,3 +1,7 @@
 [workspace]
 resolver = "3"
-members = ["crates/stillwatch-collector", "crates/stillwatch-storage"]
+members = [
+    "crates/stillwatch-collector",
+    "crates/stillwatch-directory",
+    "crates/stillwatch-storage",
+]

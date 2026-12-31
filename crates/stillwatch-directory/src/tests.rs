@@ -1,13 +1,13 @@
 //! Tests of the drive checks and the directory operations. Those that need the
 //! real drive root are ignored by default.
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
-use std::io::{self, ErrorKind, Write};
-use std::process::Command;
-use std::{env, fs, thread};
+use std::fs::File;
+use std::{env, fs, process};
 
-use crate::{DirectoryId, Error, SystemRoot, create, direct_volume, sys, verify};
+use crate::fixture::{Fixture, pause_if_requested, run};
+use crate::{
+    DirectoryId, Error, SystemRoot, child_error, create, direct_volume, is_plain_file, sys, verify,
+};
 
 #[test]
 fn only_a_single_direct_volume_mapping_is_accepted() {
@@ -29,80 +29,58 @@ fn only_a_single_direct_volume_mapping_is_accepted() {
     }
 }
 
-/// An entry with a generated name at the drive root, removed on drop.
-struct Fixture {
-    leaf: String,
-    path: String,
+#[test]
+fn directory_lock_excludes_others_until_released() {
+    let path = env::temp_dir().join(format!("stillwatch-directory-{}-lock", process::id()));
+    let moved = path.with_extension("moved");
+    fs::create_dir(&path).expect("create directory");
+    let name = path.to_str().expect("UTF-8 path");
+
+    let lock = sys::open_locked(name).expect("lock directory");
+    let conflict = sys::open_locked(name).map_err(child_error);
+    assert_eq!(conflict.err(), Some(Error::Busy));
+    assert!(fs::rename(&path, &moved).is_err());
+    assert!(fs::remove_dir(&path).is_err());
+    sys::open(name).expect("inspect locked directory");
+    // The holder can still work with files inside.
+    fs::write(path.join("file"), b"").expect("create file");
+    fs::remove_file(path.join("file")).expect("remove file");
+
+    drop(lock);
+    drop(sys::open_locked(name).expect("lock again"));
+    fs::rename(&path, &moved).expect("rename directory");
+    let missing = sys::open_locked(name).map_err(child_error);
+    assert_eq!(missing.err(), Some(Error::Absent));
+    fs::remove_dir(&moved).expect("remove directory");
 }
 
-impl Fixture {
-    /// Runs `create` with a new name and path. It must panic only if it left
-    /// nothing behind.
-    fn new<T>(create: impl FnOnce(&str, &str) -> T) -> (Self, T) {
-        let root = SystemRoot::open().expect("check drive root");
-        let random = RandomState::new().build_hasher().finish();
-        let leaf = format!("sw2b-{random:016x}");
-        let path = root.child(&leaf);
-        let created = create(&leaf, &path);
-        (Self { leaf, path }, created)
-    }
+#[test]
+fn plain_files_and_hard_links_are_recognized() {
+    let directory = env::temp_dir().join(format!("stillwatch-directory-{}-file", process::id()));
+    fs::create_dir(&directory).expect("create directory");
+    let [file, second] = ["file", "second"].map(|name| directory.join(name));
+    let open = |path: &std::path::Path| -> File {
+        sys::open(path.to_str().expect("UTF-8 path")).expect("open entry")
+    };
 
-    fn protected() -> (Self, DirectoryId) {
-        let (fixture, created) = Self::new(|leaf, _| {
-            let created = create(leaf);
-            assert!(
-                matches!(created, Ok(_) | Err(Error::CreatedUnverified)),
-                "create fixture, which needs elevation: {created:?}"
-            );
-            created
-        });
-        // Checked only now, so that an unverified directory is still removed.
-        let id = created.expect("verify new fixture");
-        (fixture, id)
-    }
+    fs::write(&file, b"").expect("create file");
+    assert_eq!(is_plain_file(&open(&file)), Ok(true));
+    assert_eq!(sys::link_count(&open(&file)), Ok(1));
+    fs::hard_link(&file, &second).expect("create hard link");
+    assert_eq!(sys::link_count(&open(&file)), Ok(2));
 
-    fn assert_refused(&self, expected: &DirectoryId) {
-        assert_eq!(create(&self.leaf), Err(Error::AlreadyExists));
-        assert_eq!(verify(&self.leaf, expected), Err(Error::NotProtected));
-    }
+    assert_eq!(is_plain_file(&open(&directory)), Ok(false));
+
+    fs::remove_file(&second).expect("remove hard link");
+    fs::remove_file(&file).expect("remove file");
+    fs::remove_dir(&directory).expect("remove directory");
 }
 
-impl Drop for Fixture {
-    /// Never recursive. For a junction this removes the link, not its target.
-    fn drop(&mut self) {
-        let removed = match fs::symlink_metadata(&self.path) {
-            Ok(metadata) if metadata.is_file() => fs::remove_file(&self.path),
-            _ => fs::remove_dir(&self.path),
-        };
-        let is_gone = fs::symlink_metadata(&self.path)
-            .is_err_and(|error| error.kind() == ErrorKind::NotFound);
-        if !is_gone {
-            eprintln!("fixture {} was not removed: {removed:?}", self.leaf);
-            assert!(thread::panicking(), "fixture cleanup failed");
-        }
-    }
-}
-
-fn run(program: &str, arguments: &[&str]) {
-    let windows = sys::windows_directory().expect("find Windows");
-    let output = Command::new(format!("{windows}\\System32\\{program}"))
-        .args(arguments)
-        .output()
-        .expect("run Windows tool");
-    assert!(output.status.success(), "{program} failed");
-}
-
-/// Lets someone else test access to the fixture. See the README.
-fn pause_if_requested(leaf: &str) {
-    if env::var_os("STILLWATCH_TEST_PAUSE").is_some_and(|value| value == "1") {
-        // The test harness may have left its own text on the current line.
-        let mut stdout = io::stdout();
-        writeln!(stdout, "\nREADY {leaf}").expect("announce fixture");
-        stdout.flush().expect("flush announcement");
-        io::stdin()
-            .read_line(&mut String::new())
-            .expect("wait for input");
-    }
+fn assert_refused(fixture: &Fixture, expected: &DirectoryId) {
+    let leaf = &fixture.leaf;
+    assert_eq!(create(leaf), Err(Error::AlreadyExists));
+    assert_eq!(verify(leaf, expected), Err(Error::NotProtected));
+    assert_eq!(fixture.lock(expected).err(), Some(Error::NotProtected));
 }
 
 #[test]
@@ -121,32 +99,37 @@ fn protects_a_real_directory() {
     pause_if_requested(leaf);
     assert_eq!(verify(leaf, &id), Ok(()));
 
+    let lock = fixture.lock(&id).expect("lock directory");
+    assert_eq!(lock.path(), fixture.path.trim_start_matches(r"\\?\"));
+    assert_eq!(fixture.lock(&id).err(), Some(Error::Busy));
+    assert_eq!(verify(leaf, &id), Ok(()), "verify while locked");
+    drop(lock);
+
     // A link to a valid protected directory is still refused.
     let (link, ()) = Fixture::new(|_, path| {
         let path = path.trim_start_matches(r"\\?\");
         let target = fixture.path.trim_start_matches(r"\\?\");
         run("cmd.exe", &["/d", "/c", "mklink", "/J", path, target]);
     });
-    link.assert_refused(&id);
+    assert_refused(&link, &id);
     drop(link);
     assert_eq!(verify(leaf, &id), Ok(()), "target after removing the link");
 
     let (file, ()) = Fixture::new(|_, path| {
-        fs::File::create_new(path).expect("create file");
+        File::create_new(path).expect("create file");
     });
-    file.assert_refused(&id);
+    assert_refused(&file, &id);
     drop(file);
 
     // The same name with the same protection is still a different directory.
     fs::remove_dir(&fixture.path).expect("remove directory");
     assert_eq!(verify(leaf, &id), Err(Error::Absent));
+    assert_eq!(fixture.lock(&id).err(), Some(Error::Absent));
     let replacement = create(leaf).expect("replace directory");
     assert_eq!(verify(leaf, &id), Err(Error::IdentityMismatch));
+    assert_eq!(fixture.lock(&id).err(), Some(Error::IdentityMismatch));
     assert_eq!(verify(leaf, &replacement), Ok(()));
 
-    run(
-        "icacls.exe",
-        &[&fixture.path, "/grant", "*S-1-5-32-545:(RX)"],
-    );
-    fixture.assert_refused(&replacement);
+    fixture.grant_users_read(None);
+    assert_refused(&fixture, &replacement);
 }

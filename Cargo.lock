@@ -94,6 +94,7 @@ name = "stillwatch-storage"
 version = "0.1.0"
 dependencies = [
  "rusqlite",
+ "stillwatch-directory",
 ]
 
 [[package]]

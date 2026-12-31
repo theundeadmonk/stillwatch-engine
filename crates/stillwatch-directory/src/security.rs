@@ -4,7 +4,7 @@
 //! missing, malformed or not understood is refused.
 
 use windows_sys::Win32::Security::{
-    CONTAINER_INHERIT_ACE, INHERIT_ONLY_ACE, OBJECT_INHERIT_ACE, SE_DACL_PRESENT,
+    CONTAINER_INHERIT_ACE, INHERIT_ONLY_ACE, INHERITED_ACE, OBJECT_INHERIT_ACE, SE_DACL_PRESENT,
     SE_DACL_PROTECTED, SE_SELF_RELATIVE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
@@ -51,17 +51,23 @@ pub fn is_safe_parent(descriptor: &[u8]) -> bool {
 
 /// Whether the descriptor is exactly what [`PROTECTED_SDDL`] produces.
 pub fn is_protected(descriptor: &[u8]) -> bool {
-    let is_full_control = |rule: &Rule, sid| {
-        rule.allows
-            && rule.flags == OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE
-            && rule.mask == FILE_ALL_ACCESS
-            && rule.sid.is(sid)
-    };
     Descriptor::parse(descriptor).is_some_and(|descriptor| {
         descriptor.blocks_inheritance
             && descriptor.owner.is(ADMINISTRATORS)
-            && matches!(&descriptor.rules[..], [first, second]
-                if is_full_control(first, SYSTEM) && is_full_control(second, ADMINISTRATORS))
+            && descriptor.is_private(OBJECT_INHERIT_ACE | CONTAINER_INHERIT_ACE)
+    })
+}
+
+/// Whether the descriptor is exactly what a new file inherits from a directory
+/// created with [`PROTECTED_SDDL`].
+///
+/// The owner comes from the creating token. It can always change permissions,
+/// so only the accounts that already have full control are accepted.
+pub fn is_protected_file(descriptor: &[u8]) -> bool {
+    Descriptor::parse(descriptor).is_some_and(|descriptor| {
+        !descriptor.blocks_inheritance
+            && (descriptor.owner.is(ADMINISTRATORS) || descriptor.owner.is(SYSTEM))
+            && descriptor.is_private(INHERITED_ACE)
     })
 }
 
@@ -84,6 +90,16 @@ impl<'a> Descriptor<'a> {
             // A null list has no offset. It grants everyone full access.
             rules: parse_rules(part(bytes, 16)?)?,
         })
+    }
+
+    /// Whether the rules are full control for SYSTEM, then for Administrators,
+    /// each with exactly these flags, and nothing else.
+    fn is_private(&self, flags: u32) -> bool {
+        let is_full_control = |rule: &Rule, sid| {
+            rule.allows && rule.flags == flags && rule.mask == FILE_ALL_ACCESS && rule.sid.is(sid)
+        };
+        matches!(&self.rules[..], [first, second]
+            if is_full_control(first, SYSTEM) && is_full_control(second, ADMINISTRATORS))
     }
 }
 
@@ -205,6 +221,38 @@ mod tests {
         ];
         for (name, sddl) in refused {
             assert!(!is_protected(&descriptor(sddl)), "{name}");
+        }
+    }
+
+    #[test]
+    fn only_the_exact_inherited_file_descriptor_is_accepted() {
+        for owner in ["BA", "SY"] {
+            let sddl = format!("O:{owner}D:(A;ID;FA;;;SY)(A;ID;FA;;;BA)");
+            assert!(is_protected_file(&descriptor(&sddl)), "{owner}");
+        }
+
+        let refused = [
+            ("directory", PROTECTED_SDDL),
+            ("other owner", "O:BUD:(A;ID;FA;;;SY)(A;ID;FA;;;BA)"),
+            (
+                "one user",
+                "O:S-1-5-21-1-2-3-1001D:(A;ID;FA;;;SY)(A;ID;FA;;;BA)",
+            ),
+            ("no owner", "D:(A;ID;FA;;;SY)(A;ID;FA;;;BA)"),
+            ("protected", "O:BAD:P(A;ID;FA;;;SY)(A;ID;FA;;;BA)"),
+            ("null DACL", "O:BAD:NO_ACCESS_CONTROL"),
+            ("not inherited", "O:BAD:(A;;FA;;;SY)(A;;FA;;;BA)"),
+            ("missing rule", "O:BAD:(A;ID;FA;;;SY)"),
+            ("wrong order", "O:BAD:(A;ID;FA;;;BA)(A;ID;FA;;;SY)"),
+            ("other account", "O:BAD:(A;ID;FA;;;SY)(A;ID;FA;;;BU)"),
+            ("less access", "O:BAD:(A;ID;FA;;;SY)(A;ID;FR;;;BA)"),
+            (
+                "extra grant",
+                "O:BAD:(A;ID;FA;;;SY)(A;ID;FA;;;BA)(A;;FR;;;BU)",
+            ),
+        ];
+        for (name, sddl) in refused {
+            assert!(!is_protected_file(&descriptor(sddl)), "{name}");
         }
     }
 

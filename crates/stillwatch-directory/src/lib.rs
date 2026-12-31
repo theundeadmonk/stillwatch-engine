@@ -1,9 +1,9 @@
-//! Creates or verifies the protected directory that will hold Stillwatch data.
+//! Creates, verifies or locks the protected directory that holds Stillwatch data.
 //!
 //! The directory is always `StillwatchData` at the root of the drive that
 //! Windows runs from. Its DACL grants access only to SYSTEM and Administrators,
-//! but other users may see its name when listing the drive root. Neither
-//! function accepts a path.
+//! but other users may see its name when listing the drive root. No function
+//! accepts a path.
 //!
 //! # Caller obligations
 //!
@@ -14,10 +14,13 @@
 //!
 //! # Limits
 //!
-//! Each check describes one moment. No handle outlives the call, so later use
-//! of the directory needs its own checks. Success does not authenticate the
-//! contents or rule out earlier or offline tampering, and nothing here defends
-//! against an administrator or SYSTEM.
+//! Each check describes one moment. [`create_new`] and [`verify_existing`] keep
+//! no handle, so later use of the directory needs [`lock_existing`]. Success
+//! does not authenticate the contents or rule out earlier or offline tampering,
+//! and nothing here defends against an administrator or SYSTEM.
+//!
+//! A [`DirectoryId`] exists only in memory. Nothing stores one yet, so a
+//! directory can be reopened only by the process that created it.
 //!
 //! Any user who can add folders to the drive root can take the name first.
 //! That blocks setup, but the existing entry is never adopted, repaired or
@@ -29,6 +32,8 @@
 #[cfg(not(all(windows, target_pointer_width = "64")))]
 compile_error!("stillwatch-directory supports only 64-bit Windows");
 
+#[cfg(any(test, feature = "test-fixture"))]
+pub mod fixture;
 mod security;
 #[allow(unsafe_code)]
 mod sys;
@@ -40,7 +45,7 @@ use std::fs::File;
 use std::io;
 use std::os::windows::fs::MetadataExt;
 
-use windows_sys::Win32::Foundation::ERROR_ALREADY_EXISTS;
+use windows_sys::Win32::Foundation::{ERROR_ALREADY_EXISTS, ERROR_SHARING_VIOLATION};
 use windows_sys::Win32::Storage::FileSystem::FILE_ATTRIBUTE_REPARSE_POINT;
 
 const LEAF: &str = "StillwatchData";
@@ -80,6 +85,8 @@ pub enum Error {
     NotProtected,
     /// The directory is protected but is not the expected one.
     IdentityMismatch,
+    /// Another handle, such as another [`DirectoryLock`], is in the way.
+    Busy,
     /// Any other Windows failure, with its error code if it has one.
     Windows(Option<i32>),
 }
@@ -94,6 +101,7 @@ impl fmt::Display for Error {
             Self::Absent => "the protected directory does not exist",
             Self::NotProtected => "the directory is not protected as expected",
             Self::IdentityMismatch => "the directory is not the expected one",
+            Self::Busy => "the protected directory is in use",
             Self::Windows(Some(code)) => return write!(f, "Windows failure {code}"),
             Self::Windows(None) => "Windows failure",
         })
@@ -119,6 +127,45 @@ pub fn verify_existing(expected: &DirectoryId) -> Result<(), Error> {
     verify(LEAF, expected)
 }
 
+/// Checks the directory as [`verify_existing`] does, then keeps that same
+/// directory open and locked until the result is dropped.
+///
+/// The caller must meet the [caller obligations](crate#caller-obligations)
+/// until then. This never waits for another lock.
+pub fn lock_existing(expected: &DirectoryId) -> Result<DirectoryLock, Error> {
+    lock(LEAF, expected)
+}
+
+/// The checked directory, held open.
+///
+/// Only one lock can exist at a time, in any process. Meanwhile Windows refuses
+/// ordinary attempts to rename or delete the directory. This is file sharing,
+/// not a barrier: it does not stop handles opened only for attributes, changes
+/// to the entries inside, or a privileged program set on getting around it.
+pub struct DirectoryLock {
+    path: String,
+    _handle: File,
+    root: SystemRoot,
+}
+
+impl DirectoryLock {
+    /// The directory's ordinary `X:\name` path, valid while the lock is held.
+    pub fn path(&self) -> &str {
+        &self.path
+    }
+
+    /// Whether an open file is a regular file on this volume with one name and
+    /// exactly the owner and permissions that new files in the directory get.
+    ///
+    /// `file` needs read access. This does not check which directory holds it.
+    pub fn is_protected_file(&self, file: &File) -> Result<bool, Error> {
+        Ok(is_plain_file(file)?
+            && sys::link_count(file)? == 1
+            && sys::directory_id(file)?.volume == self.root.volume
+            && security::is_protected_file(sys::security_descriptor(file)?.bytes()))
+    }
+}
+
 fn create(leaf: &str) -> Result<DirectoryId, Error> {
     let root = SystemRoot::open()?;
     sys::create_directory(&root.child(leaf), security::PROTECTED_SDDL).map_err(
@@ -140,9 +187,23 @@ fn verify(leaf: &str, expected: &DirectoryId) -> Result<(), Error> {
     }
 }
 
+fn lock(leaf: &str, expected: &DirectoryId) -> Result<DirectoryLock, Error> {
+    let root = SystemRoot::open()?;
+    let handle = sys::open_locked(&root.child(leaf)).map_err(child_error)?;
+    if root.check(&handle)? != *expected {
+        return Err(Error::IdentityMismatch);
+    }
+    Ok(DirectoryLock {
+        path: format!("{}{leaf}", root.drive),
+        _handle: handle,
+        root,
+    })
+}
+
 /// The checked root of the Windows drive, held open while in use.
 struct SystemRoot {
-    path: String,
+    /// Such as `C:\`.
+    drive: String,
     volume: u64,
     _handle: File,
 }
@@ -161,8 +222,7 @@ impl SystemRoot {
             return Err(Error::UnsupportedVolume);
         }
 
-        let path = format!(r"\\?\{drive}");
-        let handle = sys::open(&path).map_err(windows_error)?;
+        let handle = sys::open(&format!(r"\\?\{drive}")).map_err(windows_error)?;
         if !is_plain_directory(&handle)?
             || sys::final_device_path(&handle)? != format!("{device}\\")
             || !sys::is_ntfs_with_acls(&handle)?
@@ -173,26 +233,26 @@ impl SystemRoot {
             return Err(Error::UnsafeParent);
         }
         Ok(Self {
-            path,
+            drive: drive.to_owned(),
             volume: sys::directory_id(&handle)?.volume,
             _handle: handle,
         })
     }
 
     fn child(&self, leaf: &str) -> String {
-        format!("{}{leaf}", self.path)
+        format!(r"\\?\{}{leaf}", self.drive)
     }
 
     /// Checks the entry itself, never the target of a link.
     fn inspect(&self, leaf: &str) -> Result<DirectoryId, Error> {
-        let handle = sys::open(&self.child(leaf)).map_err(|error| match error.kind() {
-            io::ErrorKind::NotFound => Error::Absent,
-            _ => windows_error(error),
-        })?;
-        let id = sys::directory_id(&handle)?;
-        if is_plain_directory(&handle)?
+        self.check(&sys::open(&self.child(leaf)).map_err(child_error)?)
+    }
+
+    fn check(&self, handle: &File) -> Result<DirectoryId, Error> {
+        let id = sys::directory_id(handle)?;
+        if is_plain_directory(handle)?
             && id.volume == self.volume
-            && security::is_protected(sys::security_descriptor(&handle)?.bytes())
+            && security::is_protected(sys::security_descriptor(handle)?.bytes())
         {
             Ok(id)
         } else {
@@ -212,6 +272,19 @@ fn direct_volume(mapping: &str) -> Option<&str> {
 fn is_plain_directory(handle: &File) -> Result<bool, Error> {
     let metadata = handle.metadata().map_err(windows_error)?;
     Ok(metadata.is_dir() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+}
+
+fn is_plain_file(handle: &File) -> Result<bool, Error> {
+    let metadata = handle.metadata().map_err(windows_error)?;
+    Ok(metadata.is_file() && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
+}
+
+fn child_error(error: io::Error) -> Error {
+    match error.raw_os_error() {
+        Some(code) if code == ERROR_SHARING_VIOLATION.cast_signed() => Error::Busy,
+        _ if error.kind() == io::ErrorKind::NotFound => Error::Absent,
+        _ => windows_error(error),
+    }
 }
 
 fn windows_error(error: io::Error) -> Error {

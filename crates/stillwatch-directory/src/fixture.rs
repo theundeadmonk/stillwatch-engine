@@ -4,11 +4,14 @@
 //! not create, or uses the real directory's name.
 
 use std::collections::hash_map::RandomState;
+use std::ffi::OsStr;
 use std::hash::{BuildHasher, Hasher};
 use std::io::{self, ErrorKind, Write};
+use std::path::Path;
+use std::process::Command;
 use std::{env, fs, thread};
 
-use crate::{DirectoryId, DirectoryLock, Error, SystemRoot, create, lock};
+use crate::{DirectoryId, DirectoryLock, Error, SystemRoot, create, lock, sys};
 
 /// An entry with a generated name at the drive root, removed on drop.
 pub struct Fixture {
@@ -48,6 +51,18 @@ impl Fixture {
     pub fn lock(&self, expected: &DirectoryId) -> Result<DirectoryLock, Error> {
         lock(&self.leaf, expected)
     }
+
+    /// Lets standard users read this directory, or the named entry directly
+    /// inside it, so that its protection is no longer valid.
+    pub fn grant_users_read(&self, name: Option<&str>) {
+        let mut path = self.path.trim_start_matches(r"\\?\").to_owned();
+        if let Some(name) = name {
+            let is_plain_name = Path::new(name).file_name() == Some(OsStr::new(name));
+            assert!(is_plain_name, "not a plain name: {name:?}");
+            path = format!("{path}\\{name}");
+        }
+        run("icacls.exe", &[&path, "/grant", "*S-1-5-32-545:(RX)"]);
+    }
 }
 
 impl Drop for Fixture {
@@ -65,6 +80,16 @@ impl Drop for Fixture {
             assert!(thread::panicking(), "fixture cleanup failed");
         }
     }
+}
+
+/// Runs a tool from the Windows directory, never from the search path.
+pub(crate) fn run(program: &str, arguments: &[&str]) {
+    let windows = sys::windows_directory().expect("find Windows");
+    let output = Command::new(format!("{windows}\\System32\\{program}"))
+        .args(arguments)
+        .output()
+        .expect("run Windows tool");
+    assert!(output.status.success(), "{program} failed");
 }
 
 /// Lets someone else test access to the fixture. See the README.

@@ -7,7 +7,6 @@ use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::windows::fs::{OpenOptionsExt, symlink_file};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::{env, fs, process};
 
 use rusqlite::{Connection, OpenFlags};
@@ -409,12 +408,7 @@ fn uses_a_real_protected_directory() {
     fs::rename(&other, &database).expect("restore database");
     assert_eq!(fixture.verify(id), Ok(()));
 
-    let granted = Command::new("icacls.exe")
-        .arg(&database)
-        .args(["/grant", "*S-1-5-32-545:(RX)"])
-        .output()
-        .expect("run icacls");
-    assert!(granted.status.success(), "icacls failed");
+    fixture.directory.grant_users_read(Some(FILE_NAME));
     refused("changed permissions");
     fs::write(&database, b"").expect("empty database");
     refused("empty file with changed permissions");

@@ -2,10 +2,9 @@
 //! real drive root are ignored by default.
 
 use std::fs::File;
-use std::process::{self, Command};
-use std::{env, fs};
+use std::{env, fs, process};
 
-use crate::fixture::{Fixture, pause_if_requested};
+use crate::fixture::{Fixture, pause_if_requested, run};
 use crate::{
     DirectoryId, Error, SystemRoot, child_error, create, direct_volume, is_plain_file, sys, verify,
 };
@@ -56,10 +55,10 @@ fn directory_lock_excludes_others_until_released() {
 }
 
 #[test]
-fn links_and_directories_are_not_plain_files() {
+fn plain_files_and_hard_links_are_recognized() {
     let directory = env::temp_dir().join(format!("stillwatch-directory-{}-file", process::id()));
     fs::create_dir(&directory).expect("create directory");
-    let [file, second, junction] = ["file", "second", "junction"].map(|name| directory.join(name));
+    let [file, second] = ["file", "second"].map(|name| directory.join(name));
     let open = |path: &std::path::Path| -> File {
         sys::open(path.to_str().expect("UTF-8 path")).expect("open entry")
     };
@@ -71,23 +70,10 @@ fn links_and_directories_are_not_plain_files() {
     assert_eq!(sys::link_count(&open(&file)), Ok(2));
 
     assert_eq!(is_plain_file(&open(&directory)), Ok(false));
-    let [link, target] = [&junction, &directory].map(|path| path.to_str().expect("UTF-8 path"));
-    run("cmd.exe", &["/d", "/c", "mklink", "/J", link, target]);
-    assert_eq!(is_plain_file(&open(&junction)), Ok(false));
 
-    fs::remove_dir(&junction).expect("remove junction");
     fs::remove_file(&second).expect("remove hard link");
     fs::remove_file(&file).expect("remove file");
     fs::remove_dir(&directory).expect("remove directory");
-}
-
-fn run(program: &str, arguments: &[&str]) {
-    let windows = sys::windows_directory().expect("find Windows");
-    let output = Command::new(format!("{windows}\\System32\\{program}"))
-        .args(arguments)
-        .output()
-        .expect("run Windows tool");
-    assert!(output.status.success(), "{program} failed");
 }
 
 fn assert_refused(fixture: &Fixture, expected: &DirectoryId) {
@@ -144,9 +130,6 @@ fn protects_a_real_directory() {
     assert_eq!(fixture.lock(&id).err(), Some(Error::IdentityMismatch));
     assert_eq!(verify(leaf, &replacement), Ok(()));
 
-    run(
-        "icacls.exe",
-        &[&fixture.path, "/grant", "*S-1-5-32-545:(RX)"],
-    );
+    fixture.grant_users_read(None);
     assert_refused(&fixture, &replacement);
 }

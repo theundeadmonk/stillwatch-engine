@@ -229,7 +229,8 @@ fn publishes_a_real_record() {
     refused(Error::RecordExists, Error::Absent, "missing directory");
     fixture.create_directory();
     refused(Error::RecordExists, Error::IdentityMismatch, "replacement");
-    assert_eq!(fixture.record_state(), state);
+    // Not `assert_eq!`, which would print real identifiers.
+    assert!(fixture.record_state() == state, "the record changed");
 
     fixture.remove_record().expect("remove record");
     refused(Error::AlreadyExists, Error::RecordAbsent, "missing record");
@@ -296,7 +297,7 @@ fn refuses_unsafe_real_records() {
         assert_eq!(fixture.open_recorded().err(), Some(expected), "{name}");
         let setup = fixture.begin_setup().err();
         assert_eq!(setup, Some(Error::RecordExists), "{name}");
-        assert_eq!(fixture.record_state(), before, "{name}");
+        assert!(fixture.record_state() == before, "{name}");
         let entry = fs::symlink_metadata(fixture.path()).map_err(|error| error.kind());
         assert_eq!(entry.err(), Some(ErrorKind::NotFound), "{name}");
     }

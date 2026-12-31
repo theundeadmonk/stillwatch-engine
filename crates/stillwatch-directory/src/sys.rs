@@ -27,7 +27,7 @@ use windows_sys::Win32::Storage::FileSystem::{
 };
 pub use windows_sys::Win32::System::Registry::REG_BINARY;
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_CREATED_NEW_KEY,
+    HKEY, HKEY_LOCAL_MACHINE, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_CREATED_NEW_KEY, REG_NONE,
     REG_OPTION_NON_VOLATILE, REG_OPTION_OPEN_LINK, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW,
     RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
 };
@@ -187,8 +187,9 @@ unsafe fn owner_and_dacl(handle: HANDLE, kind: SE_OBJECT_TYPE) -> Result<LocalDe
     Ok(LocalDescriptor(descriptor))
 }
 
-/// What a query for one exact value found.
-#[derive(Debug, PartialEq, Eq)]
+/// What a query for one exact value found. Not `Debug`, because the data can
+/// identify a real volume and its files.
+#[derive(PartialEq, Eq)]
 pub enum Value<const N: usize> {
     Absent,
     /// Binary data of exactly the expected length.
@@ -299,12 +300,15 @@ impl Key {
         }
     }
 
-    /// Writes a value. Only a key from [`Key::create`] allows this.
+    /// Writes a value. Only a key from [`Key::create`] allows this. Panics for
+    /// a type other than `REG_BINARY` and `REG_NONE`.
     pub fn set_value(&self, name: &str, kind: REG_VALUE_TYPE, data: &[u8]) -> Result<(), Error> {
+        assert!(matches!(kind, REG_BINARY | REG_NONE), "unsupported type");
         let name = wide(name);
         let length = u32::try_from(data.len()).map_err(|_| Error::Windows(None))?;
         // SAFETY: the key is open, `name` is NUL-terminated, `length` matches
-        // `data`, and both outlive the call.
+        // `data`, and both outlive the call. The type is not a string, which
+        // would need a terminator in `data`.
         check(unsafe { RegSetValueExW(self.0, name.as_ptr(), 0, kind, data.as_ptr(), length) })
     }
 }

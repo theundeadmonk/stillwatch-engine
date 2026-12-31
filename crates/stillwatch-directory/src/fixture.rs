@@ -14,6 +14,8 @@ use std::path::Path;
 use std::process::Command;
 use std::{env, fs, thread};
 
+use windows_sys::Win32::Foundation::ERROR_FILE_NOT_FOUND;
+
 use crate::{Error, RecordedDirectory, Setup, SystemRoot, open_by_record, set_up, sys};
 
 const PREFIX: &str = "sw2b-";
@@ -76,38 +78,52 @@ impl Fixture {
         self.owns_record.set(true);
     }
 
-    /// Removes the record if this fixture created it.
+    /// Removes the record if this fixture created it. After a failure, drop
+    /// tries again unless the record was already gone.
     pub fn remove_record(&self) -> Result<(), Error> {
-        if self.owns_record.take() {
-            sys::delete_key(&self.leaf)?;
+        if !self.owns_record.get() {
+            return Ok(());
         }
-        Ok(())
+        let deleted = sys::delete_key(&self.leaf);
+        let missing = Err(Error::Windows(Some(ERROR_FILE_NOT_FOUND.cast_signed())));
+        self.owns_record.set(deleted.is_err() && deleted != missing);
+        deleted
     }
 
     /// Removes the entry if this fixture created it. Never recursive. For a
-    /// junction this removes the link and leaves its target alone.
+    /// junction this removes the link and leaves its target alone. After a
+    /// failure, drop tries again unless the entry was deleted or already gone.
     pub fn remove_entry(&self) -> io::Result<()> {
-        if !self.owns_entry.take() {
+        if !self.owns_entry.get() {
             return Ok(());
         }
-        let kind = fs::symlink_metadata(&self.path)?.file_type();
-        if kind.is_file() {
-            fs::remove_file(&self.path)?;
-        } else {
-            // False for a junction.
-            if kind.is_dir() {
-                for name in self.files {
-                    let path = format!("{}\\{name}", self.path);
-                    // Removing the directory fails if anything is left.
-                    let _ = fs::remove_file(&path).or_else(|_| fs::remove_dir(&path));
-                }
-            }
-            fs::remove_dir(&self.path)?;
-        }
+        let deleted = self.delete_entry();
+        let missing = matches!(&deleted, Err(error) if error.kind() == ErrorKind::NotFound);
+        // Once it is gone, anything with this name may belong to someone else.
+        self.owns_entry.set(deleted.is_err() && !missing);
+        deleted?;
         match fs::symlink_metadata(&self.path) {
             Err(error) if error.kind() == ErrorKind::NotFound => Ok(()),
-            _ => Err(io::Error::other("the entry still exists")),
+            // Drop does not try this again, so the error carries the name.
+            _ => Err(io::Error::other(format!("{} may still exist", self.leaf))),
         }
+    }
+
+    /// Succeeds only if Windows accepted the deletion of the entry itself.
+    fn delete_entry(&self) -> io::Result<()> {
+        let kind = fs::symlink_metadata(&self.path)?.file_type();
+        if kind.is_file() {
+            return fs::remove_file(&self.path);
+        }
+        // False for a junction.
+        if kind.is_dir() {
+            for name in self.files {
+                let path = format!("{}\\{name}", self.path);
+                // Removing the directory fails if anything is left.
+                let _ = fs::remove_file(&path).or_else(|_| fs::remove_dir(&path));
+            }
+        }
+        fs::remove_dir(&self.path)
     }
 
     /// Lets standard users read this directory, or the named entry directly

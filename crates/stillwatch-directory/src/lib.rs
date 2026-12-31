@@ -2,26 +2,63 @@
 //! remembers it together with its database file.
 //!
 //! The directory is always `StillwatchData` at the root of the drive that
-//! Windows runs from. Its DACL grants access only to SYSTEM and Administrators,
-//! but other users may see its name when listing the drive root. No function
-//! accepts a path or a name.
+//! Windows runs from. No function accepts a path, a name or an account.
+//!
+//! # Access
+//!
+//! Only SYSTEM, Administrators and one fixed service account get access. Other
+//! users may still see the directory's name when listing the drive root. The
+//! account is `NT SERVICE\StillwatchWriter`, for a planned service that will
+//! maintain the database with few rights. Nothing here installs, starts or
+//! checks that service.
+//!
+//! | Object | SYSTEM and Administrators | Service account |
+//! | --- | --- | --- |
+//! | Directory | Full control | List it and add files |
+//! | Files that setup creates | Full control | Read and write |
+//! | Registry key | Full control | Read values and permissions |
+//!
+//! The service account cannot add folders, delete or rename the directory or
+//! the files that setup creates, or change the permissions of either. It can
+//! delete files that it creates itself, such as database journals. By default
+//! it cannot change their permissions, although an owner normally could.
+//!
+//! These permissions are set when each object is created and never changed. Every
+//! check requires exactly the expected owner and grants. A directory or key from
+//! an earlier build, which granted nothing to the service account, is refused
+//! and left as it was. It is never upgraded.
 //!
 //! # Identity record
 //!
 //! Setup ends by writing one registry value, `Identity` in the new key
 //! `HKLM\SOFTWARE\StillwatchData`. It holds the volume and the file system's
-//! identities of the directory and the file. The key has the same owner and
-//! grants as the directory. [`open_recorded`] needs nothing else, so it works in
-//! a later process. The record is written once and never updated or deleted.
+//! identities of the directory and the file. [`open_recorded`] needs nothing
+//! else, so it works in a later process. The record is written once and never
+//! updated or deleted.
 //!
 //! # Caller obligations
 //!
-//! Call these functions only from trusted, elevated setup or maintenance code
-//! that is not impersonating another user. Drive letters must not be remapped,
-//! and the process must see the normal machine registry, without overrides or
-//! redirection. `HKLM\SOFTWARE` must have its usual protection. This is not
-//! checked. No other privileged program may change the directory, the drive
-//! root or the record during a call.
+//! Call these functions only from trusted, elevated setup code that is not
+//! impersonating another user, and only before the service is registered. Its
+//! account has access from the moment the directory exists, so setup must:
+//!
+//! 1. Have exclusive control of the installation, and establish that the service
+//!    name is unused and that no process or token can still act as its account.
+//! 2. Create the directory and the file, publish the record and finish every
+//!    elevated check, including any after [`Error::RecordUnconfirmed`].
+//! 3. Only then register or start the service.
+//!
+//! None of this is checked. Otherwise the service account could, for example, add
+//! a file right after a check found none.
+//!
+//! Once the service has ever run, its account may have changed the files, even if
+//! it is now stopped. Elevated code must treat them as untrusted input and never
+//! parse them.
+//!
+//! Drive letters must not be remapped, and the process must see the normal
+//! machine registry, without overrides or redirection. `HKLM\SOFTWARE` must have
+//! its usual protection. This is not checked. No other privileged program may
+//! change the directory, the drive root or the record during a call.
 //!
 //! Use [`begin_setup`] only for a known first installation. Finding no record
 //! and no directory does not prove that there never were any.
@@ -40,6 +77,13 @@
 //! - Each check describes one moment. Success does not authenticate the
 //!   contents or rule out earlier or offline tampering, and nothing here defends
 //!   against an administrator or SYSTEM.
+//! - The permissions limit what the service account can change. They do not prove
+//!   that a process is the service or that its token is restricted, and they do
+//!   not protect the contents if the service is compromised.
+//! - The service account can fill the directory with files of any name and give
+//!   its own files other permissions. It can also change attributes and alternate
+//!   data streams, which are not checked. It may be able to add hard links or
+//!   reparse data, which make later checks fail.
 //! - The record tells the original entries from replacements. It does not notice
 //!   edits made in place or an older version restored over the same file.
 //!   Windows can reuse an identity after the entry is deleted.
@@ -119,7 +163,7 @@ pub enum Error {
     /// the way.
     Busy,
     /// The file is not a regular file on this volume with one name and exactly
-    /// the owner and permissions that new files in the directory get.
+    /// the owner and permissions of a file that setup creates in the directory.
     FileNotProtected,
     /// The file is protected but is not the recorded one.
     FileMismatch,
@@ -200,7 +244,8 @@ impl Setup {
         &self.directory.path
     }
 
-    /// Checks that an open file is protected as new files in the directory are.
+    /// Checks that an open file is protected as files that setup creates in the
+    /// directory are.
     ///
     /// `file` needs read access. This does not check which directory holds it.
     pub fn check_file(&self, file: &File) -> Result<(), Error> {

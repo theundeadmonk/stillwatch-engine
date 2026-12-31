@@ -8,11 +8,21 @@
 //! # Caller obligations
 //!
 //! The [obligations of `stillwatch-directory`](stillwatch_directory#caller-obligations)
-//! apply for the whole call: trusted, elevated setup or maintenance code that
-//! is not impersonating anyone, stable drive letters, the normal machine
-//! registry and no interference from other privileged programs. The process
-//! token must not change either, because it decides who owns the files that
-//! SQLite creates. Use [`create_new`] only for a known first installation.
+//! apply for the whole call: trusted, elevated setup code that is not
+//! impersonating anyone, stable drive letters, the normal machine registry and
+//! no interference from other privileged programs. The process token must not
+//! change either, because it decides who owns the files that SQLite creates.
+//! Use [`create_new`] only for a known first installation.
+//!
+//! Use both functions only before the `StillwatchWriter` service is registered.
+//! Its account can write to the database and add files next to it as soon as
+//! they exist. Setup must first establish that nothing can act as that account,
+//! then finish creation and any verification before it registers the service.
+//!
+//! Once the service has ever run, the database and any files next to it are
+//! untrusted input, even if it is now stopped. Elevated code must never open them
+//! with SQLite again, so it must not call [`verify_existing`] either. This is not
+//! checked.
 //!
 //! # Safeguards
 //!
@@ -38,7 +48,8 @@
 //! - Success means the file is the recorded one, with the expected markers and
 //!   no schema objects. It does not authenticate the file or prove its
 //!   integrity. It cannot reveal edits made in place, an older version restored
-//!   over the same file, or earlier or offline tampering.
+//!   over the same file, or earlier or offline tampering. It says nothing about
+//!   what the service account does later.
 //! - Holding the directory and file open blocks ordinary renames and deletion.
 //!   It does not block POSIX-style renames, handles that were already open,
 //!   hard links or other changes made by administrators or SYSTEM.
@@ -152,8 +163,9 @@ impl std::error::Error for Error {}
 /// The caller must meet the [caller obligations](crate#caller-obligations).
 /// After an error, whatever was created stays in place. If the error is
 /// [`RecordUnconfirmed`](stillwatch_directory::Error::RecordUnconfirmed), use
-/// [`verify_existing`] to find out whether creation succeeded. After any other
-/// error this call recorded nothing, so a database it left cannot be used.
+/// [`verify_existing`] to find out whether creation succeeded, still before the
+/// service is registered. After any other error this call recorded nothing, so a
+/// database it left cannot be used.
 pub fn create_new() -> Result<(), Error> {
     set_up(begin_setup())
 }
@@ -162,7 +174,8 @@ pub fn create_new() -> Result<(), Error> {
 /// protected, and that the database is an empty version 1 database, without
 /// changing anything.
 ///
-/// The caller must meet the [caller obligations](crate#caller-obligations).
+/// The caller must meet the [caller obligations](crate#caller-obligations). In
+/// particular, this is only for setup before the service is registered.
 pub fn verify_existing() -> Result<(), Error> {
     verify_recorded(open_recorded())
 }

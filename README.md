@@ -84,8 +84,9 @@ cargo test --locked -p stillwatch-storage creates_and_reopens -- --ignored --noc
 The storage test also verifies its database in new processes that are given only
 the generated name. It starts them itself, as the ignored test
 `reopens_a_real_database_by_name`, which does nothing when run alone. This shows
-that the record outlives the process, not that it survives a restart or a power
-failure. Those are not tested.
+that a fresh process can verify the database after the handles used to create it
+are closed. The process that created it is still running. Restarting Windows and
+losing power are not tested.
 
 To check access from a standard user account, set one or both of these variables
 to `1` first. At each pause the test prints one line, then waits for a newline or

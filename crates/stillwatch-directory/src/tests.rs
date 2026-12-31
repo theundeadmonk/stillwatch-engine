@@ -5,7 +5,7 @@ use std::fs::{File, OpenOptions};
 use std::io::ErrorKind;
 use std::{env, fs, process};
 
-use windows_sys::Win32::System::Registry::{REG_BINARY, REG_SZ};
+use windows_sys::Win32::System::Registry::{REG_BINARY, REG_NONE};
 
 use crate::fixture::{Fixture, is_generated, pause_if_requested, run};
 use crate::record::{LINK_VALUE_NAME, Record, VALUE_NAME};
@@ -249,9 +249,9 @@ fn refuses_unsafe_real_records() {
     let cases: [(&str, &str, Values, Error); 7] = [
         ("empty", PROTECTED_KEY_SDDL, &[], Error::RecordIncomplete),
         (
-            "text",
+            "wrong type",
             PROTECTED_KEY_SDDL,
-            &[(VALUE_NAME, REG_SZ, &valid)],
+            &[(VALUE_NAME, REG_NONE, &valid)],
             Error::RecordInvalid,
         ),
         (
@@ -284,7 +284,7 @@ fn refuses_unsafe_real_records() {
             PROTECTED_KEY_SDDL,
             &[
                 (VALUE_NAME, REG_BINARY, &valid),
-                (LINK_VALUE_NAME, REG_SZ, link),
+                (LINK_VALUE_NAME, REG_BINARY, link),
             ],
             Error::RecordInvalid,
         ),

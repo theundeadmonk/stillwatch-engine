@@ -1,7 +1,8 @@
 //! Creates or verifies the protected directory that will hold Stillwatch data.
 //!
 //! The directory is always `StillwatchData` at the root of the drive that
-//! Windows runs from. Only SYSTEM and Administrators can access it. Neither
+//! Windows runs from. Its DACL grants access only to SYSTEM and Administrators,
+//! but other users may see its name when listing the drive root. Neither
 //! function accepts a path.
 //!
 //! # Caller obligations

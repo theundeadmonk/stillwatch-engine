@@ -1,4 +1,5 @@
-//! Tests that need the real drive root. They are ignored by default.
+//! Tests of the drive checks and the directory operations. Those that need the
+//! real drive root are ignored by default.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};

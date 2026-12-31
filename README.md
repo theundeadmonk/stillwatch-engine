@@ -14,13 +14,14 @@ permissions. Callers must supply a protected local directory, as described in
 
 Another internal library, `stillwatch-directory`, can create or verify the
 protected directory meant to hold that database: `StillwatchData` at the root of
-the drive Windows runs from, open only to SYSTEM and Administrators. Nothing uses
-it yet, and it adds no files, service access or installer. It needs a fixed NTFS
-drive with safe root permissions, and trusted, elevated setup code. It never
-adopts or repairs an existing entry, so any user who can add folders to the drive
-root can block setup by taking the name first. Its checks describe one moment and
-do not protect against administrators or offline changes. See
-[its documentation](crates/stillwatch-directory/src/lib.rs).
+the drive Windows runs from. The directory's DACL grants access only to SYSTEM
+and Administrators, but other users may see its name when listing the drive root.
+Nothing uses this library yet, and it adds no files, service access or installer.
+It needs a fixed NTFS drive with safe root permissions, and trusted, elevated
+setup code. It never adopts or repairs an existing entry, so any user who can add
+folders to the drive root can block setup by taking the name first. Its checks
+describe one moment and do not protect against administrators or offline changes.
+See [its documentation](crates/stillwatch-directory/src/lib.rs).
 
 ## Build and test
 

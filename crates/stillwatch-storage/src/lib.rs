@@ -1,40 +1,54 @@
 //! Creates or verifies the empty version 1 inventory database.
 //!
 //! The database lives in the protected directory from `stillwatch-directory`.
-//! Setup creates that directory first and keeps its [`DirectoryId`]. The
-//! functions here take that identity, never a path.
+//! [`create_new`] creates both and records their identities in the registry.
+//! [`verify_existing`] finds them through that record, so it works in a new
+//! process. Neither function accepts a path or an identity.
 //!
 //! # Caller obligations
 //!
 //! The [obligations of `stillwatch-directory`](stillwatch_directory#caller-obligations)
 //! apply for the whole call: trusted, elevated setup or maintenance code that
-//! is not impersonating anyone, stable drive letters and no interference from
-//! other privileged programs. The process token must not change either, because
-//! it decides who owns the files that SQLite creates.
+//! is not impersonating anyone, stable drive letters, the normal machine
+//! registry and no interference from other privileged programs. The process
+//! token must not change either, because it decides who owns the files that
+//! SQLite creates. Use [`create_new`] only for a known first installation.
 //!
 //! # Safeguards
 //!
-//! Each call checks and locks the directory, then opens the database file,
-//! checks its type, links, volume, owner and permissions, and keeps it open
-//! while SQLite uses it. Only then is anything read or written. The directory
-//! stays locked until SQLite and the file are closed, so calls never overlap.
-//! Temporary storage stays in memory.
+//! Each call locks the directory, then opens the database file, checks its type,
+//! links, volume, owner and permissions, and keeps it open while SQLite uses it.
+//! Verification also compares the directory and the open file with the record.
+//! Only then is anything read or written. The directory stays locked until
+//! SQLite and the file are closed. Temporary storage stays in memory.
+//!
+//! The record is written last, after SQLite has committed and closed the
+//! database. Until then, verification reports that there is no record.
+//!
+//! # Concurrency
+//!
+//! Calls never wait for the directory or overlap in it. While another call is
+//! running, verification reports [`Error::Busy`], or a missing or incomplete
+//! record if that call is setup. A second setup is always refused. The record is
+//! checked first, then the directory, leftover journals, the file and its
+//! contents. Only the first problem is reported.
 //!
 //! # Limits
 //!
-//! - Success means the file has the expected markers and no schema objects. It
-//!   does not authenticate the file or prove its integrity, and cannot reveal
-//!   earlier or offline tampering.
+//! - Success means the file is the recorded one, with the expected markers and
+//!   no schema objects. It does not authenticate the file or prove its
+//!   integrity. It cannot reveal edits made in place, an older version restored
+//!   over the same file, or earlier or offline tampering.
 //! - Holding the directory and file open blocks ordinary renames and deletion.
 //!   It does not block POSIX-style renames, handles that were already open,
 //!   hard links or other changes made by administrators or SYSTEM.
-//! - The file is not remembered between calls. A valid replacement made in the
-//!   meantime is accepted.
-//! - The [`DirectoryId`] is not stored, so only the process that created the
-//!   directory can use the database for now.
-//! - A failed creation can leave an empty or partial file, or a journal. Later
-//!   calls refuse these. Nothing here migrates, resets, repairs or deletes a
-//!   database, so they need manual attention.
+//! - A failed or interrupted creation can leave the directory, an empty, partial
+//!   or complete file, a journal or a record. Nothing here migrates, resets,
+//!   repairs or deletes them. Without a usable record even a complete database
+//!   is refused, so these cases need manual attention.
+//! - Losing power soon after creation can lose the record but keep the database.
+//!   System Restore, backups and disk copies can also separate or replace them.
+//!   See the [limits of `stillwatch-directory`](stillwatch_directory#limits).
 //! - If Windows is set to make individual administrators the owners of what
 //!   they create, creation is refused and leaves an empty file.
 
@@ -51,7 +65,7 @@ use std::time::Duration;
 
 use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
-use stillwatch_directory::{DirectoryId, DirectoryLock, lock_existing};
+use stillwatch_directory::{RecordedDirectory, Setup, begin_setup, open_recorded};
 
 const FILE_NAME: &str = "inventory.sqlite3";
 const SIDECAR_SUFFIXES: [&str; 3] = ["-journal", "-wal", "-shm"];
@@ -77,11 +91,12 @@ const ERROR_SHARING_VIOLATION: i32 = 32;
 /// Why an operation failed. No variant carries a path.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Error {
-    /// The protected directory could not be locked or a file in it could not
-    /// be checked.
+    /// The protected directory or the identity record could not be created or
+    /// was refused, or a file could not be checked.
     Directory(stillwatch_directory::Error),
     /// A journal, WAL or shared-memory file is present and was left in place.
-    /// This is checked first, so it can also mean the database is in use.
+    /// This is checked before the database file, so it can also mean the
+    /// database is in use.
     SidecarPresent,
     /// A file or link already has the database's name.
     AlreadyExists,
@@ -91,8 +106,10 @@ pub enum Error {
     Uninitialized,
     /// The entry with the database's name is not a regular file with one name
     /// and exactly the expected owner and permissions. If creation reports
-    /// this, it left the new, empty file in place.
+    /// this, it left the new file in place.
     UnprotectedFile,
+    /// The file is protected but is not the one that was recorded.
+    ReplacedFile,
     /// Another application's database, or a version or journal format this
     /// build does not support.
     Unsupported,
@@ -110,12 +127,13 @@ pub enum Error {
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Directory(error) => write!(f, "protected directory failure: {error}"),
+            Self::Directory(error) => write!(f, "protected storage failure: {error}"),
             Self::SidecarPresent => f.write_str("a database recovery file is present"),
             Self::AlreadyExists => f.write_str("the database already exists"),
             Self::Absent => f.write_str("the database does not exist"),
             Self::Uninitialized => f.write_str("the database file is empty"),
             Self::UnprotectedFile => f.write_str("the database file is not protected as expected"),
+            Self::ReplacedFile => f.write_str("the database file is not the recorded one"),
             Self::Unsupported => f.write_str("the database is foreign or unsupported"),
             Self::Malformed => f.write_str("the database is malformed or has unexpected contents"),
             Self::Busy => f.write_str("the database is busy"),
@@ -128,67 +146,74 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Creates an empty version 1 database in the `directory`, refusing to touch an
-/// existing one.
+/// Creates the protected directory with an empty version 1 database, then
+/// records the identity of both. Refuses to touch anything that exists.
 ///
 /// The caller must meet the [caller obligations](crate#caller-obligations).
-/// After an error the file may exist and is never deleted. Even a failed commit
-/// may have taken effect, so use [`verify_existing`] to find out.
-pub fn create_new(directory: &DirectoryId) -> Result<(), Error> {
-    create_locked(lock_existing(directory))
+/// After an error, whatever was created stays in place. If the error is
+/// [`RecordUnconfirmed`](stillwatch_directory::Error::RecordUnconfirmed), use
+/// [`verify_existing`] to find out whether creation succeeded. After any other
+/// error this call recorded nothing, so a database it left cannot be used.
+pub fn create_new() -> Result<(), Error> {
+    set_up(begin_setup())
 }
 
-/// Checks that an empty version 1 database exists in the `directory` and is
-/// still protected, without changing it.
+/// Checks that the recorded directory and database are the original ones, still
+/// protected, and that the database is an empty version 1 database, without
+/// changing anything.
 ///
 /// The caller must meet the [caller obligations](crate#caller-obligations).
-pub fn verify_existing(directory: &DirectoryId) -> Result<(), Error> {
-    verify_locked(lock_existing(directory))
+pub fn verify_existing() -> Result<(), Error> {
+    verify_recorded(open_recorded())
 }
 
-type LockResult = Result<DirectoryLock, stillwatch_directory::Error>;
-
-/// Holds the lock until [`create`] has closed everything.
-fn create_locked(lock: LockResult) -> Result<(), Error> {
-    let lock = lock.map_err(directory_error)?;
-    create(lock.path(), |file| lock.is_protected_file(file))
+fn set_up(setup: Result<Setup, stillwatch_directory::Error>) -> Result<(), Error> {
+    let setup = setup.map_err(directory_error)?;
+    let file = create(setup.path(), |file| setup.check_file(file))?;
+    // SQLite is closed, but the file and the directory are still held.
+    setup.publish(file).map_err(directory_error)
 }
 
 /// Holds the lock until [`verify`] has closed everything.
-fn verify_locked(lock: LockResult) -> Result<(), Error> {
-    let lock = lock.map_err(directory_error)?;
-    verify(lock.path(), |file| lock.is_protected_file(file))
+fn verify_recorded(
+    directory: Result<RecordedDirectory, stillwatch_directory::Error>,
+) -> Result<(), Error> {
+    let directory = directory.map_err(directory_error)?;
+    verify(directory.path(), |file| directory.check_file(file))
 }
 
+/// Gives the new file, held open since before SQLite used it.
+///
 /// `directory` must be an ordinary absolute path to a locked directory.
 fn create(
     directory: &str,
-    is_protected: impl FnOnce(&File) -> Result<bool, stillwatch_directory::Error>,
-) -> Result<(), Error> {
+    check_file: impl FnOnce(&File) -> Result<(), stillwatch_directory::Error>,
+) -> Result<File, Error> {
     let path = database_path(directory);
     refuse_sidecars(&path)?;
     // Reserve the name here because SQLite would accept an existing file.
     // Locals drop in reverse order, so the file outlives the connection.
     let file = open_file(&path, OpenOptions::new().write(true).create_new(true))?;
-    require_protected(is_protected(&file))?;
+    check_file(&file).map_err(directory_error)?;
     if file.metadata().map_err(file_error)?.len() != 0 {
         return Err(Error::Malformed);
     }
 
     let mut connection = open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let result = initialize(&mut connection);
-    result.and(close(connection))
+    result.and(close(connection))?;
+    Ok(file)
 }
 
 /// `directory` has the same requirements as in [`create`].
 fn verify(
     directory: &str,
-    is_protected: impl FnOnce(&File) -> Result<bool, stillwatch_directory::Error>,
+    check_file: impl FnOnce(&File) -> Result<(), stillwatch_directory::Error>,
 ) -> Result<(), Error> {
     let path = database_path(directory);
     refuse_sidecars(&path)?;
     let file = open_file(&path, &mut OpenOptions::new())?;
-    require_protected(is_protected(&file))?;
+    check_file(&file).map_err(directory_error)?;
     check_header(&file)?;
 
     let mut connection = open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
@@ -226,14 +251,6 @@ fn open_file(path: &str, options: &mut OpenOptions) -> Result<File, Error> {
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(path)
         .map_err(file_error)
-}
-
-fn require_protected(result: Result<bool, stillwatch_directory::Error>) -> Result<(), Error> {
-    match result {
-        Ok(true) => Ok(()),
-        Ok(false) => Err(Error::UnprotectedFile),
-        Err(error) => Err(directory_error(error)),
-    }
 }
 
 /// Checks the file before SQLite sees it, because even a read-only connection
@@ -353,6 +370,8 @@ fn check_contents(
 fn directory_error(error: stillwatch_directory::Error) -> Error {
     match error {
         stillwatch_directory::Error::Busy => Error::Busy,
+        stillwatch_directory::Error::FileNotProtected => Error::UnprotectedFile,
+        stillwatch_directory::Error::FileMismatch => Error::ReplacedFile,
         error => Error::Directory(error),
     }
 }

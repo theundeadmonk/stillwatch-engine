@@ -1,17 +1,20 @@
 //! Most tests use ordinary temporary directories, whose files cannot have the
 //! required owner and permissions. They call the shared routines with a
-//! substitute for that one check. The ignored test uses the real check.
+//! substitute for that one check. The ignored tests use the real check.
 
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::windows::fs::{OpenOptionsExt, symlink_file};
 use std::path::{Path, PathBuf};
-use std::{env, fs, process};
+use std::process::{self, Command, Stdio};
+use std::{env, fs};
 
 use rusqlite::{Connection, OpenFlags};
-use stillwatch_directory::fixture::{Fixture as DirectoryFixture, pause_if_requested};
-use stillwatch_directory::{DirectoryId, Error as DirectoryError};
+use stillwatch_directory::Error as DirectoryError;
+use stillwatch_directory::fixture::{
+    Fixture as DirectoryFixture, open_recorded, pause_after_recording, pause_if_requested,
+};
 
 use super::{Error, FILE_NAME, TEMP_STORE_MEMORY};
 
@@ -35,6 +38,9 @@ pub fn before_commit(connection: &Connection) {
 
     let leaf = directory.file_name().and_then(|leaf| leaf.to_str());
     if let Some(leaf) = leaf.filter(|leaf| leaf.starts_with("sw2b-")) {
+        // Nothing is recorded before the database is complete.
+        let recorded = open_recorded(leaf).err();
+        assert_eq!(recorded, Some(DirectoryError::RecordAbsent));
         pause_if_requested(leaf);
     }
 }
@@ -59,11 +65,11 @@ impl Fixture {
     }
 
     fn create(&self) -> Result<(), Error> {
-        super::create(self.path(), |_| Ok(true))
+        super::create(self.path(), |_| Ok(())).map(drop)
     }
 
     fn verify(&self) -> Result<(), Error> {
-        super::verify(self.path(), |_| Ok(true))
+        super::verify(self.path(), |_| Ok(()))
     }
 }
 
@@ -147,25 +153,25 @@ fn temporary_storage_stays_in_memory() {
 }
 
 #[test]
-fn protection_is_checked_before_contents() {
+fn file_is_checked_before_contents() {
     let fixture = Fixture::new("unprotected");
-    let refuse = |_: &fs::File| Ok(false);
+    let create = |error| super::create(fixture.path(), |_| Err(error)).map(drop);
+    let verify = |error| super::verify(fixture.path(), |_| Err(error));
 
-    assert_eq!(
-        super::create(fixture.path(), refuse),
-        Err(Error::UnprotectedFile)
-    );
+    let unprotected = create(DirectoryError::FileNotProtected);
+    assert_eq!(unprotected, Err(Error::UnprotectedFile));
     let reserved = snapshot(&fixture.0);
     assert_eq!(reserved, Files::from([(FILE_NAME.into(), Vec::new())]));
-    assert_eq!(
-        super::verify(fixture.path(), refuse),
-        Err(Error::UnprotectedFile)
-    );
+
+    // The empty file itself would be reported as uninitialized.
     let failed = DirectoryError::Windows(Some(5));
-    assert_eq!(
-        super::verify(fixture.path(), |_| Err(failed)),
-        Err(Error::Directory(failed))
-    );
+    for (error, expected) in [
+        (DirectoryError::FileNotProtected, Error::UnprotectedFile),
+        (DirectoryError::FileMismatch, Error::ReplacedFile),
+        (failed, Error::Directory(failed)),
+    ] {
+        assert_eq!(verify(error), Err(expected));
+    }
     assert_eq!(snapshot(&fixture.0), reserved);
     assert_eq!(fixture.create(), Err(Error::AlreadyExists));
     assert_eq!(fixture.verify(), Err(Error::Uninitialized));
@@ -183,10 +189,13 @@ fn database_is_pinned_until_the_call_ends() {
         assert!(fs::rename(&database, fixture.0.join("moved")).is_err());
         assert!(fs::remove_file(&database).is_err(), "delete");
         assert_eq!(snapshot(&fixture.0), before);
-        Ok(true)
+        Ok(())
     };
 
-    assert_eq!(super::create(fixture.path(), is_pinned), Ok(()));
+    let created = super::create(fixture.path(), is_pinned).expect("create database");
+    // The returned file still pins the name until it has been recorded.
+    is_pinned(&created).expect("check created file");
+    drop(created);
     assert_eq!(super::verify(fixture.path(), is_pinned), Ok(()));
     fs::rename(&other, &database).expect("replace after release");
 }
@@ -287,136 +296,167 @@ fn locked_database_is_busy_until_released() {
 }
 
 #[test]
-fn directory_lock_failures_are_reported() {
+fn directory_and_record_failures_are_reported() {
     for (failure, expected) in [
         (DirectoryError::Busy, Error::Busy),
         (
             DirectoryError::IdentityMismatch,
             Error::Directory(DirectoryError::IdentityMismatch),
         ),
+        (
+            DirectoryError::RecordAbsent,
+            Error::Directory(DirectoryError::RecordAbsent),
+        ),
     ] {
-        assert_eq!(super::create_locked(Err(failure)), Err(expected));
-        assert_eq!(super::verify_locked(Err(failure)), Err(expected));
+        assert_eq!(super::set_up(Err(failure)), Err(expected));
+        assert_eq!(super::verify_recorded(Err(failure)), Err(expected));
     }
 }
 
-/// A protected directory at the drive root. On drop, only the names that the
-/// test uses are removed from it, never recursively.
-struct ProtectedFixture {
-    path: PathBuf,
-    id: DirectoryId,
-    directory: DirectoryFixture,
-}
+const OTHER_NAME: &str = "other";
+const CHILD_TEST: &str = "tests::reopens_a_real_database_by_name";
+const CHILD_VARIABLE: &str = "STILLWATCH_TEST_REOPEN";
+
+/// A generated name for a protected directory and its record.
+struct ProtectedFixture(DirectoryFixture);
 
 impl ProtectedFixture {
-    const OTHER_NAME: &str = "other";
-
     fn new() -> Self {
-        let (directory, id) = DirectoryFixture::protected();
-        let path = directory.lock(&id).expect("lock directory").path().into();
-        Self {
-            path,
-            id,
-            directory,
+        Self(DirectoryFixture::new(&[
+            FILE_NAME,
+            JOURNAL_NAME,
+            "inventory.sqlite3-wal",
+            "inventory.sqlite3-shm",
+            OTHER_NAME,
+        ]))
+    }
+
+    // These differ from the public functions only in the name.
+    fn create(&self) -> Result<(), Error> {
+        let result = super::set_up(self.0.begin_setup());
+        let unconfirmed = Err(Error::Directory(DirectoryError::RecordUnconfirmed));
+        if result.is_ok() || result == unconfirmed {
+            self.0.claim_record();
         }
+        result
     }
 
-    // These differ from the public functions only in the directory's name.
-    fn create(&self, id: &DirectoryId) -> Result<(), Error> {
-        super::create_locked(self.directory.lock(id))
+    fn verify(&self) -> Result<(), Error> {
+        super::verify_recorded(self.0.open_recorded())
     }
 
-    fn verify(&self, id: &DirectoryId) -> Result<(), Error> {
-        super::verify_locked(self.directory.lock(id))
+    /// Verifies in a new process that is given only the name.
+    fn verify_in_new_process(&self) -> String {
+        let output = Command::new(env::current_exe().expect("find test executable"))
+            .args(["--exact", CHILD_TEST, "--ignored", "--nocapture"])
+            .env(CHILD_VARIABLE, self.0.leaf())
+            .stdin(Stdio::null())
+            .output()
+            .expect("run child process");
+        assert!(output.status.success(), "child process failed");
+        // A run that matched no test would succeed too, but print no outcome.
+        let output = String::from_utf8(output.stdout).expect("UTF-8 output");
+        let marker = format!("REOPENED {} ", self.0.leaf());
+        let mut outcomes = output.lines().filter_map(|line| line.strip_prefix(&marker));
+        let outcome = outcomes.next().expect("child outcome").to_owned();
+        assert_eq!(outcomes.next(), None, "one outcome");
+        outcome
     }
 
-    fn assert_refused(&self, create: Error, verify: Error, name: &str) {
-        let before = snapshot(&self.path);
-        assert_eq!(self.create(&self.id), Err(create), "create: {name}");
-        assert_eq!(self.verify(&self.id), Err(verify), "verify: {name}");
-        assert_eq!(snapshot(&self.path), before, "files: {name}");
+    fn assert_refused(&self, setup: DirectoryError, verify: Error, name: &str) {
+        let path = Path::new(self.0.path());
+        let before = snapshot(path);
+        let setup = Err(Error::Directory(setup));
+        assert_eq!(self.create(), setup, "create: {name}");
+        assert_eq!(self.verify(), Err(verify), "verify: {name}");
+        assert_eq!(snapshot(path), before, "files: {name}");
     }
 }
 
-impl Drop for ProtectedFixture {
-    fn drop(&mut self) {
-        let sidecars = super::SIDECAR_SUFFIXES.map(|suffix| format!("{FILE_NAME}{suffix}"));
-        for name in [FILE_NAME, Self::OTHER_NAME]
-            .into_iter()
-            .chain(sidecars.iter().map(String::as_str))
-        {
-            let path = self.path.join(name);
-            // The directory's own cleanup fails if anything is left.
-            let _ = fs::remove_file(&path).or_else(|_| fs::remove_dir(&path));
-        }
+/// Only reads, and accepts only generated names, so it has nothing to clean up.
+#[test]
+#[ignore = "started by creates_and_reopens_a_real_database, does nothing alone"]
+fn reopens_a_real_database_by_name() {
+    if let Some(leaf) = env::var_os(CHILD_VARIABLE) {
+        let leaf = leaf.to_str().expect("UTF-8 name");
+        let result = super::verify_recorded(open_recorded(leaf));
+        // The test harness may have left its own text on the current line.
+        println!("\nREOPENED {leaf} {result:?}");
     }
 }
 
 #[test]
-#[ignore = "needs elevation and creates directories at the drive root"]
-fn uses_a_real_protected_directory() {
+#[ignore = "needs elevation and creates entries at the drive root and in HKLM"]
+fn creates_and_reopens_a_real_database() {
     let fixture = ProtectedFixture::new();
-    let id = &fixture.id;
-    let database = fixture.path.join(FILE_NAME);
-    let journal = fixture.path.join(JOURNAL_NAME);
-    let other = fixture.path.join(ProtectedFixture::OTHER_NAME);
-
-    // Nothing is created without the right directory and the lock.
-    assert_eq!(fixture.verify(id), Err(Error::Absent));
-    let mismatch = Err(Error::Directory(DirectoryError::IdentityMismatch));
-    let stranger = ProtectedFixture::new().id.clone();
-    assert_eq!(fixture.create(&stranger), mismatch);
-    let lock = fixture.directory.lock(id).expect("lock directory");
-    fixture.assert_refused(Error::Busy, Error::Busy, "locked directory");
-    drop(lock);
-    assert!(snapshot(&fixture.path).is_empty());
+    let directory = Path::new(fixture.0.path());
+    let [database, journal, other] =
+        [FILE_NAME, JOURNAL_NAME, OTHER_NAME].map(|name| directory.join(name));
+    let no_record = Error::Directory(DirectoryError::RecordAbsent);
+    assert_eq!(fixture.verify(), Err(no_record));
+    assert!(!directory.exists());
 
     // This pauses before committing if requested. See the README.
-    assert_eq!(fixture.create(id), Ok(()));
+    assert_eq!(fixture.create(), Ok(()));
     let interrupted = UNCOMMITTED.take();
-    let valid = snapshot(&fixture.path);
+    let valid = snapshot(directory);
     assert_eq!(valid.keys().collect::<Vec<_>>(), [FILE_NAME]);
-    assert_eq!(fixture.verify(id), Ok(()));
-    assert_eq!(fixture.create(id), Err(Error::AlreadyExists));
-    assert_eq!(fixture.verify(&stranger), mismatch);
-    assert_eq!(snapshot(&fixture.path), valid);
+    pause_after_recording(fixture.0.leaf());
+    assert_eq!(fixture.verify_in_new_process(), "Ok(())");
+    assert_eq!(fixture.verify(), Ok(()));
+
+    let refused = |verify, name| {
+        fixture.assert_refused(DirectoryError::RecordExists, verify, name);
+    };
+    let lock = fixture.0.open_recorded().expect("lock directory");
+    refused(Error::Busy, "locked directory");
+    drop(lock);
 
     for suffix in super::SIDECAR_SUFFIXES {
-        let sidecar = fixture.path.join(format!("{FILE_NAME}{suffix}"));
+        let sidecar = directory.join(format!("{FILE_NAME}{suffix}"));
         fs::write(&sidecar, b"recovery data").expect("write sidecar");
-        fixture.assert_refused(Error::SidecarPresent, Error::SidecarPresent, suffix);
+        refused(Error::SidecarPresent, suffix);
         fs::remove_file(&sidecar).expect("remove sidecar");
     }
 
-    // What a crash during creation would have left.
-    for (name, bytes) in &interrupted {
-        fs::write(fixture.path.join(name), bytes).expect("restore file");
-    }
-    fixture.assert_refused(Error::SidecarPresent, Error::SidecarPresent, "interrupted");
-    fs::remove_file(&journal).expect("remove journal");
-    fs::write(&database, &valid[&OsString::from(FILE_NAME)]).expect("restore database");
-    assert_eq!(fixture.verify(id), Ok(()));
-
-    let refused = |name| fixture.assert_refused(Error::AlreadyExists, Error::UnprotectedFile, name);
-    fs::hard_link(&database, &other).expect("create hard link");
-    refused("hard link");
-    fs::remove_file(&database).expect("remove hard link");
+    // The original stays, so its identity cannot be reused. The identity is
+    // compared before the contents, which are first valid and then not.
+    fs::rename(&database, &other).expect("move database");
+    refused(Error::Absent, "missing database");
+    fs::copy(&other, &database).expect("copy database");
+    let copied = snapshot(directory);
+    assert_eq!(
+        copied[&OsString::from(FILE_NAME)],
+        copied[&OsString::from(OTHER_NAME)]
+    );
+    refused(Error::ReplacedFile, "identical copy");
+    assert_eq!(fixture.verify_in_new_process(), "Err(ReplacedFile)");
+    fs::write(&database, b"other").expect("write other contents");
+    refused(Error::ReplacedFile, "other file");
+    fs::remove_file(&database).expect("remove other file");
 
     symlink_file(&other, &database).expect("create link");
-    refused("symbolic link");
+    refused(Error::UnprotectedFile, "symbolic link");
     fs::remove_file(&database).expect("remove link");
-    fs::rename(&other, &database).expect("restore database");
-    assert_eq!(fixture.verify(id), Ok(()));
-
-    fixture.directory.grant_users_read(Some(FILE_NAME));
-    refused("changed permissions");
-    fs::write(&database, b"").expect("empty database");
-    refused("empty file with changed permissions");
-    fs::remove_file(&database).expect("remove database");
-
     fs::create_dir(&database).expect("create directory");
-    assert_eq!(fixture.create(id), Err(Error::AlreadyExists));
-    assert_eq!(fixture.verify(id), Err(Error::UnprotectedFile));
+    assert_eq!(fixture.verify(), Err(Error::UnprotectedFile));
     fs::remove_dir(&database).expect("remove directory");
-    assert_eq!(fixture.verify(id), Err(Error::Absent));
+
+    fs::rename(&other, &database).expect("restore database");
+    assert_eq!(fixture.verify(), Ok(()));
+    fs::hard_link(&database, &other).expect("create hard link");
+    refused(Error::UnprotectedFile, "hard link");
+    fs::remove_file(&other).expect("remove hard link");
+    assert_eq!(fixture.verify(), Ok(()));
+
+    fixture.0.grant_users_read(Some(FILE_NAME));
+    refused(Error::UnprotectedFile, "changed permissions");
+
+    // A crash during creation would have left these files and no record.
+    fixture.0.remove_record().expect("remove record");
+    for (name, bytes) in &interrupted {
+        fs::write(directory.join(name), bytes).expect("restore file");
+    }
+    assert!(journal.exists());
+    fixture.assert_refused(DirectoryError::AlreadyExists, no_record, "interrupted");
 }

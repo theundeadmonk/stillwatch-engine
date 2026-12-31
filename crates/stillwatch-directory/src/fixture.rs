@@ -23,8 +23,9 @@ const PREFIX: &str = "sw2b-";
 /// A generated name for an entry at the drive root and a registry key. On drop
 /// it removes each of them only if this fixture created it.
 pub struct Fixture {
-    pub(crate) leaf: String,
-    pub(crate) path: String,
+    leaf: String,
+    /// The verbatim path, unlike [`Fixture::path()`].
+    path: String,
     /// The only names that are ever removed from inside the directory.
     files: &'static [&'static str],
     owns_entry: Cell<bool>,

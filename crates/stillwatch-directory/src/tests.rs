@@ -121,7 +121,7 @@ fn only_generated_names_are_fixtures() {
 }
 
 fn assert_refused(fixture: &Fixture, expected: &EntryId) {
-    let leaf = &fixture.leaf;
+    let leaf = fixture.leaf();
     assert_eq!(create(leaf), Err(Error::AlreadyExists));
     assert_eq!(lock(leaf, expected).err(), Some(Error::NotProtected));
 }
@@ -137,7 +137,7 @@ fn system_root_is_accepted() {
 fn protects_a_real_directory() {
     let fixture = Fixture::new(&[]);
     let id = fixture.create_directory();
-    let leaf = fixture.leaf.as_str();
+    let leaf = fixture.leaf();
     assert_eq!(create(leaf), Err(Error::AlreadyExists));
     pause_if_requested(leaf);
 

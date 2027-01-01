@@ -13,7 +13,8 @@ The current version contains two programs:
   code 2. See [The writer service](#the-writer-service).
 
 An internal library can read the software registrations of the whole machine and
-of single users, and find the user profiles to try, but no program uses it yet. See
+of single users, find the user profiles to try and read the products that Windows
+Installer knows, but no program uses it yet. See
 [Reading software registrations](#reading-software-registrations).
 
 Two more internal libraries prepare for storing the inventory. The collector uses
@@ -233,6 +234,40 @@ Beyond the limits above:
   change and that no entry had a gap. It does not show that the user is signed in,
   that the entries are current or that one not seen was removed.
 
+### Reading the products of Windows Installer
+
+`msi::read_products` asks Windows Installer itself for the products in one scope:
+those for the whole machine, or the managed or the unmanaged ones of one SID that
+`discover_profiles` found. It never reads the private registry keys of Windows
+Installer, compares the products with the registrations above or changes anything.
+
+For each product it gives the scope, the product code and three properties exactly as
+Windows gave them: `State`, `VersionString` and `Version`. Each is read on its own,
+and a failure keeps its exact error code or reason. Text over 1 MiB is reported but
+not read. Only a `State` of `5` means installed and only `1` means advertised, which
+is offered to users but not installed. Anything else is unknown. A version never
+decides this.
+
+The result says how the pass ended and whether a product had gaps. Gaps can be normal.
+Products that are only advertised usually have no `VersionString`, for example, so a
+gap is not a reason to try again.
+
+Nothing here says that a list is complete:
+
+- Reaching the end only means that Windows gave no more products to this process.
+- Windows leaves out unmanaged products of other users that are only advertised,
+  without any notice. Some properties of their installed products can be missing.
+- Reading other users needs administrator rights. Being refused does not mean that a
+  user has no products.
+- Products of users that `discover_profiles` does not list cannot be read. It always
+  skips SYSTEM, but includes service accounts whose SIDs have the form of a user's.
+  Its entries can be stale, and Windows can answer with an empty list for those.
+- An error while listing ends the pass and can hide later products. So does a product
+  code that appears twice, which is reported separately. Products given before remain
+  usable as a part.
+- It is not a snapshot, and changes are not checked for. A product that was not seen is
+  never proof that it was removed.
+
 ## Build and test
 
 You need 64-bit Windows and stable Rust with the MSVC toolchain.
@@ -252,7 +287,8 @@ processor types are not tested.
 ### Testing the registration reader
 
 Normal test runs use made-up answers and read a few keys that every Windows
-system has. They never read the real registrations or list profiles. One ignored
+system has. They never read the real registrations or list profiles. They load the
+library of Windows Installer but never ask it about products. One ignored
 test needs an elevated terminal. It creates a key in each view of `HKLM\SOFTWARE`,
 named `sw5b-` plus 16 random hex digits, and removes both again. If the test is
 killed, remove them by hand or restart Windows, which discards them.

@@ -5,7 +5,8 @@ use std::cell::Cell;
 use std::ops::ControlFlow::{self, Break, Continue};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_MORE_DATA,
+    ERROR_ACCESS_DENIED, ERROR_FILE_NOT_FOUND, ERROR_INVALID_HANDLE, ERROR_KEY_DELETED,
+    ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND,
 };
 use windows_sys::Win32::System::Registry::{REG_BINARY, REG_DWORD, REG_SZ};
 
@@ -356,6 +357,19 @@ fn a_missing_key_is_told_apart_from_a_missing_ancestor() {
             read(&["SOFTWARE", &missing]),
             stopped(Stop::Ancestor(KeyFailure::Missing))
         );
+    }
+}
+
+#[test]
+fn a_deleted_key_is_told_apart_from_a_missing_one() {
+    for (code, failure) in [
+        (ERROR_FILE_NOT_FOUND, KeyFailure::Missing),
+        (ERROR_PATH_NOT_FOUND, KeyFailure::Missing),
+        (ERROR_KEY_DELETED, KeyFailure::Deleted),
+        (ERROR_ACCESS_DENIED, KeyFailure::AccessDenied),
+        (ERROR_MORE_DATA, KeyFailure::Windows(ERROR_MORE_DATA)),
+    ] {
+        assert_eq!(KeyFailure::from_code(code), failure);
     }
 }
 

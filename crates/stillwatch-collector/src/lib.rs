@@ -1,5 +1,6 @@
-//! Reads the software registrations that Windows keeps for the whole machine.
-//! Nothing uses this yet, and the `stillwatch-collector` program does not either.
+//! Reads the software registrations that Windows keeps for the whole machine, and
+//! finds user profiles that could have their own. Nothing uses this yet, and the
+//! `stillwatch-collector` program does not either.
 //!
 //! [`read_machine_registrations`] reads the direct subkeys of
 //! `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall` in one registry
@@ -9,6 +10,9 @@
 //! It only reads. It never follows registry links, expands or interprets values,
 //! looks at the paths in them or runs anything. Everything it gives is untrusted
 //! and can be private.
+//!
+//! [`discover_profiles`] only finds profiles and has its own limits. Nothing reads
+//! the registrations of single users yet.
 //!
 //! # Limits
 //!
@@ -36,6 +40,9 @@ use windows_sys::Win32::Foundation::{
 
 use sys::{Found, Key};
 
+pub use profiles::{Candidate, Discovery, ListFailure, Sid, Source, discover_profiles};
+
+mod profiles;
 #[allow(unsafe_code)]
 mod sys;
 #[cfg(test)]
@@ -110,8 +117,10 @@ pub enum Value {
 /// Why a key was not read.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum KeyFailure {
-    /// It does not exist, or vanished.
+    /// It does not exist.
     Missing,
+    /// It was deleted or unloaded while it was in use here.
+    Deleted,
     AccessDenied,
     /// It is a registry link, which is never followed.
     Link,
@@ -124,7 +133,8 @@ pub enum KeyFailure {
 impl KeyFailure {
     fn from_code(code: u32) -> Self {
         match code {
-            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_KEY_DELETED => Self::Missing,
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Self::Missing,
+            ERROR_KEY_DELETED => Self::Deleted,
             ERROR_ACCESS_DENIED => Self::AccessDenied,
             code => Self::Windows(code),
         }
@@ -206,13 +216,19 @@ fn read_subkeys(
     )
 }
 
-/// Opens one key at a time, so that a link is noticed at every level.
-fn open_watched(ancestors: &[&str], leaf: &str, view: View) -> Result<sys::Watched, Stop> {
+/// Opens one key at a time, so that a link is noticed at every level. Gives the
+/// last, or `None` without ancestors.
+fn open_ancestors(ancestors: &[&str], view: View) -> Result<Option<Key>, KeyFailure> {
     let mut parent = None;
     for name in ancestors {
-        let key = Key::open(parent.as_ref(), &utf16(name), view, sys::READ_VALUES);
-        parent = Some(key.map_err(Stop::Ancestor)?);
+        let key = Key::open(parent.as_ref(), &utf16(name), view, sys::READ_VALUES)?;
+        parent = Some(key);
     }
+    Ok(parent)
+}
+
+fn open_watched(ancestors: &[&str], leaf: &str, view: View) -> Result<sys::Watched, Stop> {
+    let parent = open_ancestors(ancestors, view).map_err(Stop::Ancestor)?;
     Key::open(parent.as_ref(), &utf16(leaf), view, sys::LIST_AND_WATCH)
         .map_err(Stop::Uninstall)?
         .watch()

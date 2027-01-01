@@ -2,18 +2,19 @@
 //! tests, in `fixture`.
 
 use std::io;
+use std::mem::ManuallyDrop;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
 
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, WAIT_OBJECT_0,
-    WAIT_TIMEOUT,
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME,
+    WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Registry::{
-    HKEY, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_NOTIFY, KEY_QUERY_VALUE, KEY_WOW64_32KEY,
-    KEY_WOW64_64KEY, REG_LINK, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
+    HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_ENUMERATE_SUB_KEYS, KEY_NOTIFY, KEY_QUERY_VALUE,
+    KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_LINK, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
     REG_NOTIFY_CHANGE_SECURITY, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RegCloseKey, RegEnumKeyExW,
-    RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryValueExW,
+    RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW,
 };
 use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
 
@@ -23,7 +24,8 @@ use crate::{KeyFailure, View, utf16};
 pub mod fixture;
 
 pub const READ_VALUES: REG_SAM_FLAGS = KEY_QUERY_VALUE;
-pub const LIST_AND_WATCH: REG_SAM_FLAGS = KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | KEY_NOTIFY;
+pub const LIST: REG_SAM_FLAGS = KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS;
+pub const LIST_AND_WATCH: REG_SAM_FLAGS = LIST | KEY_NOTIFY;
 
 /// Windows keeps the target of a registry link in this value.
 const LINK_VALUE_NAME: &str = "SymbolicLinkValue";
@@ -39,6 +41,21 @@ pub struct Key(HKEY);
 pub struct Found {
     pub kind: u32,
     pub size: u32,
+}
+
+/// Two values that differ show that a key changed. Equal ones do not prove that
+/// it stayed the same.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Stamp {
+    /// The number of direct subkeys.
+    pub subkeys: u32,
+    /// When the key was last written, as a `FILETIME`.
+    pub written: u64,
+}
+
+/// Gives `HKEY_USERS`. It is predefined and only borrowed, so it is never closed.
+pub fn users() -> ManuallyDrop<Key> {
+    ManuallyDrop::new(Key(HKEY_USERS))
 }
 
 impl Key {
@@ -103,12 +120,42 @@ impl Key {
         }
     }
 
+    pub fn stamp(&self) -> Result<Stamp, u32> {
+        let mut subkeys = 0;
+        let mut written = FILETIME::default();
+        // SAFETY: the key is open or predefined, `subkeys` and `written` are
+        // writable, and the null arguments are optional.
+        let code = unsafe {
+            RegQueryInfoKeyW(
+                self.0,
+                null_mut(),
+                null_mut(),
+                null(),
+                &mut subkeys,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                &mut written,
+            )
+        };
+        match code {
+            ERROR_SUCCESS => Ok(Stamp {
+                subkeys,
+                written: u64::from(written.dwHighDateTime) << 32 | u64::from(written.dwLowDateTime),
+            }),
+            code => Err(code),
+        }
+    }
+
     /// Gives the exact name of the subkey at `index`, or `None` after the last.
     pub fn subkey_name(&self, index: u32) -> Result<Option<Vec<u16>>, u32> {
         let mut buffer = [0; NAME_BUFFER];
         let mut length = NAME_BUFFER as u32;
-        // SAFETY: the key is open, `buffer` has `length` writable units, `length`
-        // is writable, and the null arguments are optional.
+        // SAFETY: the key is open or predefined, `buffer` has `length` writable
+        // units, `length` is writable, and the null arguments are optional.
         let code = unsafe {
             RegEnumKeyExW(
                 self.0,
@@ -156,8 +203,8 @@ impl Key {
 
 impl Drop for Key {
     fn drop(&mut self) {
-        // SAFETY: `self` owns this open key and closes it once. Predefined keys
-        // are never stored.
+        // SAFETY: `self` owns this open key and closes it once. The predefined key
+        // from `users` is never dropped.
         unsafe { RegCloseKey(self.0) };
     }
 }

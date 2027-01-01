@@ -7,7 +7,9 @@ use std::mem;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use super::{GAP_RETRY, MIN_PAUSE, REFRESH, SETTLE, StopHandle, Visit, back_off, pass};
+use super::{
+    GAP_RETRY, NextSweep, REFRESH, StopHandle, Visit, back_off, pass, pause, wait_for_sweep,
+};
 use crate::sys::{self, Event, Key, Watched};
 use crate::users::fingerprint;
 use crate::{
@@ -17,10 +19,6 @@ use crate::{
 
 #[cfg(test)]
 mod tests;
-
-/// The longest time from one sweep to the next. A sweep looks for users and checks
-/// each of them once.
-const SWEEP: Duration = Duration::from_secs(60);
 
 /// What [`UserMonitor::run`] gives, one at a time. Not `Debug`, because it can be
 /// private.
@@ -230,63 +228,15 @@ fn monitor_users(
         };
         let now = Instant::now();
         let work = (now - start).saturating_sub(checked.reading);
-        wait_for_sweep(stop, watched.ok(), NextSweep::new(now, work, checked.due))?;
+        wait_for_sweep(
+            stop,
+            watched.ok(),
+            NextSweep::new(now, work, checked.due),
+            Instant::now,
+            |stop, change, left| sys::wait(stop, change, left),
+        )?;
     }
     Ok(())
-}
-
-/// Returns when the next sweep is due or `stop` is set.
-fn wait_for_sweep(
-    stop: &Event,
-    mut watched: Option<Watched>,
-    mut next: NextSweep,
-) -> Result<(), u32> {
-    while !stop.is_set()? {
-        let now = Instant::now();
-        if let Some(key) = &watched
-            && key.has_changed()?
-        {
-            // It notices nothing more.
-            watched = None;
-            next.change(now);
-        }
-        let left = next.due.saturating_duration_since(now);
-        if left.is_zero() {
-            break;
-        }
-        sys::wait(stop, watched.iter(), left)?;
-    }
-    Ok(())
-}
-
-/// The pause after some work, so that it takes only a small part of the time.
-fn pause(work: Duration, longest: Duration) -> Duration {
-    work.saturating_mul(10).clamp(MIN_PAUSE, longest)
-}
-
-struct NextSweep {
-    /// The end of the pause after the last sweep.
-    earliest: Instant,
-    due: Instant,
-}
-
-impl NextSweep {
-    /// `work` is how long the sweep took without the passes. `user_due` is when the
-    /// first user is due.
-    fn new(now: Instant, work: Duration, user_due: Option<Instant>) -> Self {
-        let earliest = now + pause(work, SWEEP);
-        let latest = now + SWEEP;
-        let due = user_due.map_or(latest, |due| due.min(latest));
-        Self {
-            earliest,
-            due: due.max(earliest),
-        }
-    }
-
-    /// Call this only for the first change since the sweep began.
-    fn change(&mut self, now: Instant) {
-        self.due = self.due.min(self.earliest.max(now + SETTLE));
-    }
 }
 
 /// What is known about a user without reading the registrations. If it differs, they

@@ -17,7 +17,9 @@
 //! stopped, and reads a user when something seems to have changed.
 //!
 //! [`msi`] asks Windows Installer instead of reading these keys. It is separate, has
-//! its own types and limits, and is never compared with them here.
+//! its own types and limits, and is never compared with them here. [`MsiMonitor`]
+//! asks it about the machine and all users that are found, about once a minute and when
+//! Windows Installer logs something, until it is stopped.
 //!
 //! This only reads. It never follows registry links, expands or interprets registry
 //! values, looks at the paths in them or runs any program it finds. Everything it
@@ -54,7 +56,9 @@ use windows_sys::Win32::Foundation::{
 
 use sys::{Found, Key};
 
-pub use monitor::{MachineEvent, MachineMonitor, StopHandle, UserEvent, UserMonitor};
+pub use monitor::{
+    MachineEvent, MachineMonitor, MsiEvent, MsiMonitor, StopHandle, UserEvent, UserMonitor,
+};
 pub use profiles::{Candidate, Discovery, ListFailure, Sid, Source, discover_profiles};
 pub use users::read_user_registrations;
 

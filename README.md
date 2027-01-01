@@ -14,7 +14,7 @@ The current version contains two programs:
 
 An internal library can read the software registrations of the whole machine and
 of single users, find the user profiles to try and read the products that Windows
-Installer knows, but no program uses it yet. See
+Installer knows, once or again and again, but no program uses it yet. See
 [Reading software registrations](#reading-software-registrations).
 
 Two more internal libraries prepare for storing the inventory. The collector uses
@@ -315,6 +315,38 @@ Nothing here says that a list is complete:
 - It is not a snapshot, and changes are not checked for. A product that was not seen is
   never proof that it was removed.
 
+### Monitoring the products of Windows Installer
+
+`MsiMonitor` finds the users and reads the products of the machine and both scopes of
+every user as described above, whether or not their profile is loaded. It does all of
+this again and again until it is stopped. Like the other monitors, it gives complete new
+passes, each with how it ended, and keeps, compares and classifies nothing. Each time it
+also gives the new result of `discover_profiles`.
+
+Everything is read again about a minute after the last time. That also finds what Windows
+Installer does not log, such as some products that an administrator assigns. To be faster
+than that, the monitor asks Windows to report events that Windows Installer writes to the
+local Application log, and starts about 150 milliseconds after the first one.
+
+- An event is only a hint. The monitor never looks at what it says. Failed installations
+  are logged too, and other programs can write such events. None of this tells what was
+  installed, updated or removed.
+- Not every account may read that log. The monitor then reports the error code and reads
+  everything about once a minute, or sooner for the retries below. It asks again each time.
+- The monitor tries again after one second if a list of users changed while it was read, a
+  product code appeared twice or Windows could not list the next product for any reason but
+  denied access. Repeated problems can stretch that to a minute. Any other problem waits
+  for the next usual reading or event.
+- After any work it pauses for ten times as long as that took, for at least a second and
+  at most a minute.
+- These times can slip during sleep, slow answers from Windows or a slow callback.
+
+The first time it asks for events, it loads `wevtapi.dll` from the system directory. That
+library stays loaded until the process ends, once for all monitors.
+
+A user who is no longer listed is only not covered for now, and a product that was not
+seen may still be installed. The caller must keep what was last known.
+
 ## Build and test
 
 You need 64-bit Windows and stable Rust with the MSVC toolchain.
@@ -335,12 +367,15 @@ processor types are not tested.
 
 Normal test runs use made-up answers and read a few keys that every Windows
 system has. They never read the real registrations or list profiles. They load the
-library of Windows Installer but never ask it about products. Three ignored tests
-need an elevated terminal. Each creates temporary keys in `HKLM\SOFTWARE`, named
-`sw5b-` plus 16 random hex digits, and removes them after use. Two use both views.
-The third uses only the 64-bit view, to check that a change while looking for users
-is noticed. It never lists or opens a profile. If a test is killed, restarting
-Windows discards the temporary keys.
+library of Windows Installer but never ask it about products. One test asks Windows to
+report new events of Windows Installer in the Application log, but never looks at what
+one says or writes there.
+
+Three ignored tests need an elevated terminal. Each creates temporary keys in
+`HKLM\SOFTWARE`, named `sw5b-` plus 16 random hex digits, and removes them after use.
+Two use both views. The third uses only the 64-bit view, to check that a change while
+looking for users is noticed. It never lists or opens a profile. If a test is killed,
+restarting Windows discards the temporary keys.
 
 ```powershell
 cargo test --locked -p stillwatch-collector real_keys -- --ignored

@@ -1,6 +1,7 @@
-//! Thin wrappers around the Windows calls. All unsafe code is here, in `installer`
-//! and, for tests, in `fixture`.
+//! Thin wrappers around the Windows calls. All unsafe code is here, in `installer`, in
+//! `subscription` and, for tests, in `fixture`.
 
+use std::ffi::CStr;
 use std::io;
 use std::mem::ManuallyDrop;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
@@ -9,7 +10,10 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_INVALID_HANDLE, ERROR_NO_MORE_ITEMS,
-    ERROR_SUCCESS, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_SUCCESS, FILETIME, FreeLibrary, HMODULE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_ENUMERATE_SUB_KEYS, KEY_NOTIFY, KEY_QUERY_VALUE,
@@ -27,6 +31,7 @@ use crate::{KeyFailure, View, utf16};
 #[cfg(test)]
 pub mod fixture;
 pub mod installer;
+pub mod subscription;
 
 pub const READ_VALUES: REG_SAM_FLAGS = KEY_QUERY_VALUE;
 pub const LIST: REG_SAM_FLAGS = KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS;
@@ -280,15 +285,22 @@ impl Watched {
     }
 }
 
-/// Waits until `stop` is set, one of the keys changes or the time is over. Does not
+impl AsRef<Event> for Watched {
+    /// It is set by the first change.
+    fn as_ref(&self) -> &Event {
+        &self.event
+    }
+}
+
+/// Waits until `stop` or one of the other events is set or the time is over. Does not
 /// tell which, because more than one can be true.
 pub fn wait<'a>(
     stop: &Event,
-    watched: impl Iterator<Item = &'a Watched>,
+    others: impl IntoIterator<Item = &'a Event>,
     timeout: Duration,
 ) -> Result<(), u32> {
     let mut handles = vec![stop.0.as_raw_handle()];
-    handles.extend(watched.map(|watched| watched.event.0.as_raw_handle()));
+    handles.extend(others.into_iter().map(|event| event.0.as_raw_handle()));
     let count = u32::try_from(handles.len()).map_err(|_| ERROR_INVALID_DATA)?;
     // SAFETY: `handles` has `count` handles, and the events they belong to are
     // borrowed for the whole call, so they stay open.
@@ -296,6 +308,40 @@ pub fn wait<'a>(
         WAIT_TIMEOUT => Ok(()),
         index if index < WAIT_OBJECT_0 + count => Ok(()),
         _ => Err(last_error()),
+    }
+}
+
+/// An exported function of any type. It must be cast to its real one.
+type Export = unsafe extern "system" fn() -> isize;
+
+/// A loaded library, released on drop.
+struct Library(HMODULE);
+
+impl Library {
+    /// Looks for the file in the system directory only.
+    fn load(name: &str) -> Result<Self, u32> {
+        let name = terminated(&utf16(name));
+        // SAFETY: the name is NUL-terminated and outlives the call, and the file must
+        // be null.
+        let module =
+            unsafe { LoadLibraryExW(name.as_ptr(), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
+        if module.is_null() {
+            return Err(last_error());
+        }
+        Ok(Self(module))
+    }
+
+    fn export(&self, name: &CStr) -> Result<Export, u32> {
+        // SAFETY: the library is loaded, and the name is NUL-terminated and outlives
+        // the call.
+        unsafe { GetProcAddress(self.0, name.as_ptr().cast()) }.ok_or_else(last_error)
+    }
+}
+
+impl Drop for Library {
+    fn drop(&mut self) {
+        // SAFETY: `self` owns this one reference to the library and releases it once.
+        unsafe { FreeLibrary(self.0) };
     }
 }
 

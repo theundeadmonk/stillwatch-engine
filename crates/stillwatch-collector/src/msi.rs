@@ -1,5 +1,6 @@
 //! Reads the products that Windows Installer knows in one scope. See
-//! [`read_products`].
+//! [`read_products`]. [`MsiMonitor`](crate::MsiMonitor) does so for all scopes, again and
+//! again.
 //!
 //! This is separate from the registry readers of this crate. It asks Windows
 //! Installer and never reads how that stores its data. It gives only identities,
@@ -195,8 +196,8 @@ pub enum Stop {
 /// every [`Candidate`](crate::Candidate) of
 /// [`discover_profiles`](crate::discover_profiles), for both user scopes. Do so
 /// whatever its `access` says, because Windows Installer can know products of users
-/// whose profile is not loaded. Keep what the discovery reported as well. Nothing here
-/// does this for you.
+/// whose profile is not loaded. Keep what the discovery reported as well.
+/// [`MsiMonitor`](crate::MsiMonitor) does all of this again and again.
 ///
 /// This blocks the calling thread, and a single answer from Windows can take long. It
 /// tries nothing twice, except that it asks once more for text that did not fit. It

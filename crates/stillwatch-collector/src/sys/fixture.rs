@@ -1,4 +1,4 @@
-//! Disposable registry keys for the ignored test. They are volatile, so Windows
+//! Disposable registry keys for the ignored tests. They are volatile, so Windows
 //! discards them at the latest when it restarts.
 
 use std::collections::hash_map::RandomState;
@@ -16,6 +16,7 @@ use windows_sys::Win32::System::Registry::{
     KEY_SET_VALUE, REG_CREATED_NEW_KEY, REG_OPTION_VOLATILE, RegCreateKeyExW, RegDeleteKeyExW,
     RegSetValueExW,
 };
+use windows_sys::Win32::System::Threading::{GetCurrentProcess, GetProcessHandleCount};
 
 use super::{Key, READ_VALUES, terminated, view_flag};
 use crate::{Outcome, Registration, View, read_subkeys, utf16};
@@ -28,6 +29,16 @@ pub const NO_READING: &str = "D:P(A;;0x3000a;;;BA)";
 pub fn random_name() -> String {
     let random = RandomState::new().build_hasher().finish();
     format!("sw5b-{random:016x}")
+}
+
+/// How many handles this process has open.
+pub fn handle_count() -> u32 {
+    let mut count = 0;
+    // SAFETY: the handle of the current process is always valid, and `count` is
+    // writable.
+    let succeeded = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
+    assert_ne!(succeeded, 0, "count handles");
+    count
 }
 
 /// A new key directly under `HKLM\SOFTWARE` in one view. On drop it removes the
@@ -61,6 +72,12 @@ impl Fixture {
         for (value, kind, data) in values {
             self.set_value(name, value, *kind, data);
         }
+    }
+
+    /// Deletes a subkey that [`add`](Self::add) created.
+    pub fn remove(&mut self, name: &[u16]) {
+        assert!(delete(&self.key, name, self.view), "delete key");
+        self.children.retain(|(child, _)| child != name);
     }
 
     pub fn set_value(&self, child: &[u16], name: &str, kind: u32, data: &[u8]) {

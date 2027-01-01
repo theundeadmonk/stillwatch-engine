@@ -1,0 +1,325 @@
+//! Reads the registrations for the whole machine again whenever they change. See
+//! [`MachineMonitor`].
+
+use std::ops::ControlFlow::{self, Break, Continue};
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use crate::sys::{self, Event, Watched};
+use crate::{ANCESTORS, Outcome, Registration, Stop, UNINSTALL, View, open_watched, visit_watched};
+
+#[cfg(test)]
+mod tests;
+
+/// From the first change to the next pass, so that one pass covers a short burst.
+const SETTLE: Duration = Duration::from_millis(150);
+/// The least time from the end of a pass to one that a change caused.
+const MIN_PAUSE: Duration = Duration::from_secs(1);
+/// From a pass with gaps to the next, without any change.
+const GAP_RETRY: Duration = Duration::from_secs(60);
+/// From a complete pass to the next, without any change.
+const REFRESH: Duration = Duration::from_secs(15 * 60);
+/// The longest time from a pass that ended early to the next.
+const MAX_RETRY: Duration = Duration::from_secs(60);
+
+/// What [`MachineMonitor::run`] gives, one at a time. Not `Debug`, because it can be
+/// private.
+///
+/// Passes never overlap. Each is one `Begin`, any number of `Registration` and one
+/// `End`, all for the same view.
+#[expect(
+    clippy::large_enum_variant,
+    reason = "there is only ever one, and it is never stored here"
+)]
+pub enum MachineEvent {
+    /// A new pass over this view starts from nothing.
+    Begin(View),
+    /// Provisional, like everything from a pass. Its scope has the view.
+    Registration(Registration),
+    /// How the pass over this view ended. This comes even if the source could not be
+    /// opened, the monitor was stopped or [`MachineMonitor::run`] is about to fail.
+    /// Only a panic prevents it.
+    ///
+    /// If stopping withheld a registration that was just read, `has_gaps` covers
+    /// that one too.
+    End(View, Outcome),
+}
+
+/// Reads the machine-wide registrations in both views at the start, and each view
+/// again after it changes, until it is stopped.
+///
+/// ```no_run
+/// use stillwatch_collector::{MachineEvent, MachineMonitor};
+///
+/// # fn main() -> Result<(), u32> {
+/// let monitor = MachineMonitor::new()?;
+/// let stop = monitor.stop_handle();
+/// let worker = std::thread::spawn(move || {
+///     monitor.run(|event| match event {
+///         MachineEvent::Begin(_view) => { /* start a new list */ }
+///         MachineEvent::Registration(_registration) => { /* add it */ }
+///         MachineEvent::End(_view, _outcome) => { /* use or discard the list */ }
+///     })
+/// });
+/// stop.stop()?;
+/// worker.join().expect("no panic")
+/// # }
+/// ```
+///
+/// # Using the passes
+///
+/// Each pass is a complete new reading of one view, like
+/// [`read_machine_registrations`](crate::read_machine_registrations). Nothing here
+/// keeps or compares passes, or tells what was installed, updated or removed.
+///
+/// Only compare passes over the same view for which [`Outcome::is_complete`] is
+/// true. Otherwise, never conclude from an entry that was not seen that it is gone.
+/// Keep what was last known and treat it as not covered for now. Even a complete pass
+/// has the [limits of this crate](crate#limits).
+///
+/// # When a view is read again
+///
+/// - After a pass that reached the end, about 150 ms after the first change that
+///   Windows reports, but at least 1 second after that pass. Changes until then are
+///   read together.
+/// - Without any change, 15 minutes after a complete pass, in case one went
+///   unnoticed, and 60 seconds after one with gaps.
+/// - After a pass that ended early, such as because of a change or a missing key,
+///   1 second later. Each further one in a row doubles this, up to 60 seconds.
+///   Changes are not noticed during this time, so even a key that is back or a list
+///   that is stable again can take that long to be read.
+///
+/// The views are independent, and the one that is due first is read first. These
+/// times are best effort. They get longer while the other view is read, while the
+/// callback runs, and when the computer sleeps, because Windows does not count that
+/// time in a wait.
+///
+/// # Limits
+///
+/// - Steps between two passes are not seen. If a list never stays unchanged for as
+///   long as a pass takes, no pass reaches the end, and there is only a part of it at
+///   most about once a minute.
+/// - Some changes are never reported, such as when a key above `Uninstall` is
+///   renamed. The pass after 15 minutes is for those.
+/// - An idle monitor keeps `Uninstall` open in each view that it could read.
+pub struct MachineMonitor {
+    stop: Arc<Event>,
+}
+
+/// Asks one [`MachineMonitor`] to stop. This can be cloned and used from any thread,
+/// and from the callback.
+#[derive(Clone)]
+pub struct StopHandle {
+    stop: Arc<Event>,
+}
+
+impl StopHandle {
+    /// Asks the monitor to stop, for good, and does not wait for it. This also works
+    /// before it runs, and has no effect if it is done. Dropping handles never stops
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// Windows gave this error code, and the monitor may go on.
+    pub fn stop(&self) -> Result<(), u32> {
+        self.stop.set()
+    }
+}
+
+impl MachineMonitor {
+    /// Reads nothing yet.
+    ///
+    /// # Errors
+    ///
+    /// Windows gave this error code.
+    pub fn new() -> Result<Self, u32> {
+        let stop = Arc::new(Event::new()?);
+        Ok(Self { stop })
+    }
+
+    pub fn stop_handle(&self) -> StopHandle {
+        StopHandle {
+            stop: Arc::clone(&self.stop),
+        }
+    }
+
+    /// Blocks the calling thread until a [`StopHandle`] stops it, and gives
+    /// everything to `visit` on that thread. Returns at once if it was stopped
+    /// before.
+    ///
+    /// `visit` must return promptly. Until then nothing else is read, no change is
+    /// acted on and stopping has no effect. Only one registration is kept at a time.
+    /// Memory for what `visit` keeps is up to the caller.
+    ///
+    /// Once stopped, no new pass starts. A pass in progress gives at most one more
+    /// registration and then its `End`, with [`Stop::Cancelled`] unless it already
+    /// ended early for another reason. Calls to Windows are not interrupted.
+    ///
+    /// # Errors
+    ///
+    /// Windows gave this error code when waiting or checking an event, so the
+    /// monitor cannot go on. A pass in progress still gets its `End` before, with
+    /// [`Stop::Watch`] unless it already ended early for another reason. Problems with
+    /// only one view are never errors here. They are in its `End`.
+    pub fn run(self, visit: impl FnMut(MachineEvent)) -> Result<(), u32> {
+        monitor_subkeys(&self.stop, &ANCESTORS, UNINSTALL, visit)
+    }
+}
+
+/// Does the same for any key, so that tests never need the real one.
+fn monitor_subkeys(
+    stop: &Event,
+    ancestors: &[&str],
+    leaf: &str,
+    mut visit: impl FnMut(MachineEvent),
+) -> Result<(), u32> {
+    let start = Instant::now();
+    let mut slots = [View::Bits64, View::Bits32].map(|view| Slot::new(view, start));
+    while !stop.is_set()? {
+        for slot in &mut slots {
+            if let Some(watched) = &slot.watched
+                && watched.has_changed()?
+            {
+                // It notices nothing more.
+                slot.watched = None;
+                slot.schedule.change(Instant::now());
+            }
+        }
+        let slot = first_due(&mut slots);
+        let left = slot.schedule.due.saturating_duration_since(Instant::now());
+        if !left.is_zero() {
+            let watched = slots.iter().filter_map(|slot| slot.watched.as_ref());
+            sys::wait(stop, watched, left)?;
+            continue;
+        }
+
+        slot.watched = None;
+        let view = slot.view;
+        let read = |visit: Visit| match open_watched(ancestors, leaf, view) {
+            Ok(watched) => {
+                let outcome = visit_watched(&watched, view, visit);
+                if outcome.end.is_ok() {
+                    slot.watched = Some(watched);
+                }
+                outcome
+            }
+            Err(stop) => Outcome {
+                end: Err(stop),
+                has_gaps: false,
+            },
+        };
+        let outcome = pass(view, || stop.is_set(), read, &mut visit)?;
+        slot.schedule.finish(Instant::now(), outcome);
+    }
+    Ok(())
+}
+
+type Visit<'a> = &'a mut dyn FnMut(Registration) -> ControlFlow<()>;
+
+/// Gives one pass from `Begin` to `End`. Fails only if `is_stopped` does, and then
+/// after `End`.
+fn pass(
+    view: View,
+    is_stopped: impl Fn() -> Result<bool, u32>,
+    read: impl FnOnce(Visit) -> Outcome,
+    visit: &mut impl FnMut(MachineEvent),
+) -> Result<Outcome, u32> {
+    visit(MachineEvent::Begin(view));
+    let mut outcome = Outcome {
+        end: Ok(()),
+        has_gaps: false,
+    };
+    // The last answer. Nothing more is asked or read after any other than this.
+    let go_on = Ok(false);
+    let mut stopped = is_stopped();
+    if stopped == go_on {
+        outcome = read(&mut |registration| {
+            stopped = is_stopped();
+            if stopped == go_on {
+                visit(MachineEvent::Registration(registration));
+                stopped = is_stopped();
+            }
+            if stopped == go_on {
+                Continue(())
+            } else {
+                Break(())
+            }
+        });
+    }
+    // Without registrations, nothing was asked since the beginning.
+    if stopped == go_on {
+        stopped = is_stopped();
+    }
+    if let Ok(()) | Err(Stop::Cancelled) = outcome.end {
+        outcome.end = match stopped {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(Stop::Cancelled),
+            Err(code) => Err(Stop::Watch(code)),
+        };
+    }
+    visit(MachineEvent::End(view, outcome));
+    stopped.map(|_| outcome)
+}
+
+/// One view and when to read it.
+struct Slot {
+    view: View,
+    /// The key from the last pass, if that reached the end and nothing changed since.
+    watched: Option<Watched>,
+    schedule: Schedule,
+}
+
+impl Slot {
+    fn new(view: View, start: Instant) -> Self {
+        Self {
+            view,
+            watched: None,
+            schedule: Schedule {
+                due: start,
+                finished: start,
+                failures: 0,
+            },
+        }
+    }
+}
+
+/// A view that was just read is due only after the present, so it can never keep
+/// the other one waiting forever.
+fn first_due([first, second]: &mut [Slot; 2]) -> &mut Slot {
+    if second.schedule.due < first.schedule.due {
+        second
+    } else {
+        first
+    }
+}
+
+struct Schedule {
+    /// When the next pass should start.
+    due: Instant,
+    /// When the last pass ended.
+    finished: Instant,
+    /// How many passes in a row ended early.
+    failures: u32,
+}
+
+impl Schedule {
+    fn finish(&mut self, now: Instant, outcome: Outcome) {
+        let delay = if outcome.end.is_err() {
+            // 64 seconds are already more than the longest.
+            let delay = Duration::from_secs(1 << self.failures.min(6));
+            self.failures = self.failures.saturating_add(1);
+            delay.min(MAX_RETRY)
+        } else {
+            self.failures = 0;
+            if outcome.has_gaps { GAP_RETRY } else { REFRESH }
+        };
+        self.finished = now;
+        self.due = now + delay;
+    }
+
+    /// Call this only for the first change after a pass that reached the end.
+    fn change(&mut self, now: Instant) {
+        let settled = (now + SETTLE).max(self.finished + MIN_PAUSE);
+        self.due = self.due.min(settled);
+    }
+}

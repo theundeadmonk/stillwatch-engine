@@ -142,8 +142,9 @@ would then refuse to open the database.
 
 The library in `stillwatch-collector` reads the entries directly below
 `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`. Windows keeps
-separate 64-bit and 32-bit views of this key. Each call reads one of them and
-gives the entries one at a time, without merging, filtering or saving them.
+separate 64-bit and 32-bit views of this key. `read_machine_registrations` reads
+one view once and gives the entries one at a time, without merging, filtering
+or saving them.
 
 For each entry it gives the exact name of the key and the exact type and bytes of
 nine values, such as `DisplayName` and `Publisher`. It only reads. It never
@@ -151,7 +152,19 @@ follows registry links, opens the paths it finds or runs anything.
 
 Whatever could not be read is reported, not skipped silently. That includes
 entries without access, registry links and values over 1 MiB. A pass ends early if
-Windows reports a change to the key or anything below it. It is not repeated.
+Windows reports a change to the key or anything below it.
+
+`MachineMonitor` watches both machine views. It starts listening before reading
+each view, then reads that view again when Windows signals a change. A burst of
+changes can lead to just one new pass. Each pass reports how it ended. The
+caller must keep the last known entries if a read fails or has gaps.
+
+If a key disappears or changes during a pass, the monitor retries after one
+second. Repeated interruptions can stretch that delay to a minute. A pass with
+gaps stays responsive to changes and gets another try within about a minute.
+The monitor also refreshes a complete view every 15 minutes in case Windows
+missed a change. These times can slip during sleep or a slow read or callback.
+The monitor does not compare passes, classify installations or save a history.
 
 Even a complete pass has limits:
 
@@ -288,10 +301,10 @@ processor types are not tested.
 
 Normal test runs use made-up answers and read a few keys that every Windows
 system has. They never read the real registrations or list profiles. They load the
-library of Windows Installer but never ask it about products. One ignored
-test needs an elevated terminal. It creates a key in each view of `HKLM\SOFTWARE`,
-named `sw5b-` plus 16 random hex digits, and removes both again. If the test is
-killed, remove them by hand or restart Windows, which discards them.
+library of Windows Installer but never ask it about products. Two ignored tests
+need an elevated terminal. Each creates temporary keys in both views of
+`HKLM\SOFTWARE`, named `sw5b-` plus 16 random hex digits, and removes them
+after use. If a test is killed, restarting Windows discards the temporary keys.
 
 ```powershell
 cargo test --locked -p stillwatch-collector real_keys -- --ignored

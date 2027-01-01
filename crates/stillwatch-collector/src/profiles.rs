@@ -1,4 +1,4 @@
-//! Finds which user profiles a later reader could try. See [`discover_profiles`].
+//! Finds which user profiles a reader could try. See [`discover_profiles`].
 
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
@@ -29,8 +29,8 @@ pub struct Candidate {
     pub source: Source,
     /// Whether this process could open the user's key in `HKEY_USERS` just after
     /// both listings. This is only a hint and can be outdated at once, so always
-    /// try to read, whatever it says. No failure proves that the user has no
-    /// software.
+    /// try [`read_user_registrations`](crate::read_user_registrations), whatever it
+    /// says. No failure proves that the user has no software.
     pub access: Result<(), KeyFailure>,
 }
 
@@ -67,7 +67,7 @@ impl Sid {
 
     /// Accepts only `S-1-5-21-` or `S-1-12-1-` and exactly four numbers, written
     /// as Windows does.
-    fn parse(name: &[u16]) -> Option<Self> {
+    pub(crate) fn parse(name: &[u16]) -> Option<Self> {
         let name = String::from_utf16(name).ok()?;
         let numbers = name
             .strip_prefix("S-1-5-21-")

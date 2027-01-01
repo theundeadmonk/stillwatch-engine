@@ -13,7 +13,7 @@ The current version contains two programs:
   code 2. See [The writer service](#the-writer-service).
 
 An internal library can read the software registrations of the whole machine and
-find user profiles that could have their own, but no program uses it yet. See
+of single users, and find the user profiles to try, but no program uses it yet. See
 [Reading software registrations](#reading-software-registrations).
 
 Two more internal libraries prepare for storing the inventory. The collector uses
@@ -156,7 +156,8 @@ Even a complete pass has limits:
 
 - It lists registrations, not installed software. Some programs register nothing,
   and entries can be stale or false.
-- It does not cover programs registered only for one user.
+- It does not cover programs registered only for one user, which are
+  [read separately](#reading-the-registrations-of-one-user).
 - It is not a snapshot. Restoring or replacing a key can go unnoticed, so an entry
   that was not seen is never proof that it was removed.
 
@@ -165,9 +166,9 @@ details.
 
 ### Finding user profiles
 
-Programs can also be registered for one user. Nothing reads those registrations
-yet. As a first step, `discover_profiles` finds the profiles to try. It lists the
-names in two places:
+Programs can also be registered for one user. `discover_profiles` finds the
+profiles to try but does not read their registrations. It lists the names in two
+places:
 
 - `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList`, where Windows
   keeps the profiles it knows.
@@ -194,6 +195,43 @@ These are only hints about what to try:
 - It is not a snapshot, and changes can go unnoticed, such as one loaded profile
   replacing another. A profile that was not listed is never proof that it was
   removed.
+
+### Reading the registrations of one user
+
+`read_user_registrations` takes one SID that `discover_profiles` found. It reads the
+same nine values from the entries directly below
+`HKEY_USERS\<SID>\Software\Microsoft\Windows\CurrentVersion\Uninstall`, which has no
+separate 32-bit view. Each entry says which user, or which view of the whole
+machine, it came from. Entries with the same name are never merged.
+
+Nothing goes through all users automatically. A caller should try each SID once,
+even if a list was incomplete or the key could not be opened before, and keep what
+`discover_profiles` reported next to the results.
+
+An open key can delay Windows when it unloads a profile. By default Windows can
+force the unload, which makes open keys unusable, but a policy can make it wait
+until they are closed. The library therefore opens the keys again for each entry and
+closes them before handing it over. The caller never holds one, however long it
+takes. A delay while an entry is being read remains possible.
+
+A pass ends early if `Uninstall` or a key above it cannot be opened, or if the list
+of entries changes, such as when the profile is unloaded. Entries given before that
+remain usable as a part. If only the key of one entry cannot be opened, such as when
+access is denied, that entry is still given with the reason and counts as a gap. The
+pass then tries the later entries as long as the list stays the same.
+
+Beyond the limits above:
+
+- A profile that is not loaded or not accessible is reported and has to be tried
+  again later. Like a missing `Uninstall` key, this is never reported as an empty
+  list, and it does not mean that the user has no software.
+- The checks look only at the number of entries and the time the list itself was
+  last written. They can miss changes to the values of an entry. They also miss a
+  replaced entry, or even a replaced profile, if both stay the same. Reading a
+  single value may still notice that it changed meanwhile, which counts as a gap.
+- A complete pass only means that the list was read to its end without a noticed
+  change and that no entry had a gap. It does not show that the user is signed in,
+  that the entries are current or that one not seen was removed.
 
 ## Build and test
 

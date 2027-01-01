@@ -13,25 +13,25 @@ use windows_sys::Win32::System::Registry::{REG_BINARY, REG_DWORD, REG_SZ};
 use crate::sys::fixture::{Fixture, NO_READING, random_name};
 use crate::sys::{Found, Key, READ_VALUES, counted_name};
 use crate::{
-    KeyFailure, MAX_VALUE_SIZE, Outcome, Registration, Stop, VALUE_NAMES, Value, Values, View,
-    read_subkeys, read_value, read_values, utf16, visit_all,
+    KeyFailure, MAX_VALUE_SIZE, Outcome, Registration, Scope, Stop, VALUE_NAMES, Value, Values,
+    View, read_subkeys, read_value, read_values, utf16, visit_all,
 };
 
 const VIEWS: [View; 2] = [View::Bits64, View::Bits32];
 
-const COMPLETE: Outcome = Outcome {
+pub const COMPLETE: Outcome = Outcome {
     end: Ok(()),
     has_gaps: false,
 };
 
-fn stopped(stop: Stop) -> Outcome {
+pub fn stopped(stop: Stop) -> Outcome {
     Outcome {
         end: Err(stop),
         has_gaps: false,
     }
 }
 
-fn data(kind: u32, bytes: &[u8]) -> Value {
+pub fn data(kind: u32, bytes: &[u8]) -> Value {
     Value::Data {
         kind,
         bytes: bytes.to_vec(),
@@ -39,7 +39,7 @@ fn data(kind: u32, bytes: &[u8]) -> Value {
 }
 
 /// Only the first value can exist.
-fn values(first: Value) -> Values {
+pub fn values(first: Value) -> Values {
     let mut first = Some(first);
     VALUE_NAMES.map(|_| first.take().unwrap_or(Value::Absent))
 }
@@ -169,7 +169,7 @@ fn a_bad_subkey_is_a_gap_and_hides_no_others() {
                 }
             },
             |registration| {
-                assert_eq!(registration.view, View::Bits32);
+                assert!(registration.scope == Scope::Machine(View::Bits32));
                 seen.push((registration.key_name.clone(), registration.has_gaps()));
                 Continue(())
             },
@@ -379,7 +379,7 @@ type Seen = Vec<(Vec<u16>, Result<Values, KeyFailure>)>;
 fn read_all(fixture: &Fixture, view: View) -> (Seen, Outcome) {
     let mut seen = Vec::new();
     let outcome = fixture.read(|registration| {
-        assert_eq!(registration.view, view);
+        assert!(registration.scope == Scope::Machine(view));
         seen.push((registration.key_name, registration.values));
         Continue(())
     });

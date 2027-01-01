@@ -1,5 +1,6 @@
 //! Reads registrations again whenever they change. See [`MachineMonitor`] for those of
-//! the whole machine and [`UserMonitor`] for those of users.
+//! the whole machine and [`UserMonitor`] for those of users. [`MsiMonitor`] does the same
+//! for the products of Windows Installer.
 
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::Arc;
@@ -8,8 +9,10 @@ use std::time::{Duration, Instant};
 use crate::sys::{self, Event, Watched};
 use crate::{ANCESTORS, Outcome, Registration, Stop, UNINSTALL, View, open_watched, visit_watched};
 
+pub use products::{MsiEvent, MsiMonitor};
 pub use users::{UserEvent, UserMonitor};
 
+mod products;
 #[cfg(test)]
 mod tests;
 mod users;
@@ -24,6 +27,9 @@ const GAP_RETRY: Duration = Duration::from_secs(60);
 const REFRESH: Duration = Duration::from_secs(15 * 60);
 /// The longest time from a pass that ended early to the next.
 const MAX_RETRY: Duration = Duration::from_secs(60);
+/// The longest time from one sweep to the next. A sweep looks for users and then checks
+/// or reads each of them once.
+const SWEEP: Duration = Duration::from_secs(60);
 
 /// What [`MachineMonitor::run`] gives, one at a time. Not `Debug`, because it can be
 /// private.
@@ -109,8 +115,8 @@ pub struct MachineMonitor {
     stop: Arc<Event>,
 }
 
-/// Asks one [`MachineMonitor`] or [`UserMonitor`] to stop. This can be cloned and used
-/// from any thread, and from the callback.
+/// Asks one [`MachineMonitor`], [`UserMonitor`] or [`MsiMonitor`] to stop. This can be
+/// cloned and used from any thread, and from the callback.
 #[derive(Clone)]
 pub struct StopHandle {
     stop: Arc<Event>,
@@ -192,7 +198,7 @@ fn monitor_subkeys(
         let left = slot.schedule.due.saturating_duration_since(Instant::now());
         if !left.is_zero() {
             let watched = slots.iter().filter_map(|slot| slot.watched.as_ref());
-            sys::wait(stop, watched, left)?;
+            sys::wait(stop, watched.map(AsRef::as_ref), left)?;
             continue;
         }
 
@@ -311,6 +317,65 @@ fn back_off(failures: &mut u32) -> Duration {
     let delay = Duration::from_secs(1 << (*failures).min(6));
     *failures = failures.saturating_add(1);
     delay.min(MAX_RETRY)
+}
+
+/// The pause after some work, so that it takes only a small part of the time.
+fn pause(work: Duration, longest: Duration) -> Duration {
+    work.saturating_mul(10).clamp(MIN_PAUSE, longest)
+}
+
+/// When to sweep again.
+struct NextSweep {
+    /// The end of the pause after the last sweep.
+    earliest: Instant,
+    due: Instant,
+}
+
+impl NextSweep {
+    /// `work` is how long the sweep took, without anything that has a pause of its own.
+    /// `early` is when something is due, which only counts before the usual time.
+    fn new(now: Instant, work: Duration, early: Option<Instant>) -> Self {
+        let earliest = now + pause(work, SWEEP);
+        let latest = now + SWEEP;
+        let due = early.map_or(latest, |due| due.min(latest));
+        Self {
+            earliest,
+            due: due.max(earliest),
+        }
+    }
+
+    /// Call this only for the first change since the sweep began.
+    fn change(&mut self, now: Instant) {
+        self.due = self.due.min(self.earliest.max(now + SETTLE));
+    }
+}
+
+/// Returns when the next sweep is due or `stop` is set. The event of `watched` is set
+/// by the first change since the last sweep began. `now` and `wait` stand for the clock
+/// and [`sys::wait`], so that tests never wait.
+fn wait_for_sweep(
+    stop: &Event,
+    mut watched: Option<impl AsRef<Event>>,
+    mut next: NextSweep,
+    now: impl Fn() -> Instant,
+    wait: impl Fn(&Event, Option<&Event>, Duration) -> Result<(), u32>,
+) -> Result<(), u32> {
+    while !stop.is_set()? {
+        let now = now();
+        if let Some(watch) = &watched
+            && watch.as_ref().is_set()?
+        {
+            // It notices nothing more.
+            watched = None;
+            next.change(now);
+        }
+        let left = next.due.saturating_duration_since(now);
+        if left.is_zero() {
+            break;
+        }
+        wait(stop, watched.as_ref().map(AsRef::as_ref), left)?;
+    }
+    Ok(())
 }
 
 struct Schedule {

@@ -2,17 +2,13 @@
 //! for one pass, so programs that use this library do not import it.
 
 use std::mem::transmute;
-use std::ptr::{null, null_mut};
+use std::ptr::null;
 
-use windows_sys::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_SUCCESS, FreeLibrary, HMODULE};
+use windows_sys::Win32::Foundation::{ERROR_INVALID_DATA, ERROR_SUCCESS};
 use windows_sys::Win32::System::ApplicationInstallationAndServicing::MSIINSTALLCONTEXT;
-use windows_sys::Win32::System::LibraryLoader::{
-    GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
-};
 use windows_sys::core::{PCWSTR, PWSTR};
-use windows_sys::{s, w};
 
-use super::{last_error, terminated};
+use super::{Export, Library, terminated};
 use crate::{Sid, utf16};
 
 /// A product code has 38 units. Windows adds a NUL.
@@ -60,16 +56,6 @@ pub struct Listed {
     pub owner_length: u32,
 }
 
-/// A loaded library, released on drop.
-struct Library(HMODULE);
-
-impl Drop for Library {
-    fn drop(&mut self) {
-        // SAFETY: `self` owns this one reference to the library and releases it once.
-        unsafe { FreeLibrary(self.0) };
-    }
-}
-
 /// Windows Installer, loaded until drop. The functions are only reachable through
 /// methods, so they are never called after that.
 pub struct Installer {
@@ -81,30 +67,14 @@ pub struct Installer {
 impl Installer {
     /// Loads `msi.dll` from the system directory only.
     pub fn load() -> Result<Self, u32> {
-        // SAFETY: the name is NUL-terminated and static, and the file must be null.
-        let module =
-            unsafe { LoadLibraryExW(w!("msi.dll"), null_mut(), LOAD_LIBRARY_SEARCH_SYSTEM32) };
-        if module.is_null() {
-            return Err(last_error());
-        }
-        let library = Library(module);
-        // SAFETY: the library is loaded, and the name is NUL-terminated and static.
-        let enum_products = unsafe { GetProcAddress(library.0, s!("MsiEnumProductsExW")) }
-            .ok_or_else(last_error)?;
-        // SAFETY: as above.
-        let get_product_info = unsafe { GetProcAddress(library.0, s!("MsiGetProductInfoExW")) }
-            .ok_or_else(last_error)?;
+        let library = Library::load("msi.dll")?;
+        let enum_products = library.export(c"MsiEnumProductsExW")?;
+        let get_product_info = library.export(c"MsiGetProductInfoExW")?;
         Ok(Self {
             // SAFETY: this export has exactly this signature in `msi.h`.
-            enum_products: unsafe {
-                transmute::<unsafe extern "system" fn() -> isize, EnumProductsExW>(enum_products)
-            },
+            enum_products: unsafe { transmute::<Export, EnumProductsExW>(enum_products) },
             // SAFETY: as above.
-            get_product_info: unsafe {
-                transmute::<unsafe extern "system" fn() -> isize, GetProductInfoExW>(
-                    get_product_info,
-                )
-            },
+            get_product_info: unsafe { transmute::<Export, GetProductInfoExW>(get_product_info) },
             _library: library,
         })
     }

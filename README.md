@@ -335,10 +335,12 @@ processor types are not tested.
 
 Normal test runs use made-up answers and read a few keys that every Windows
 system has. They never read the real registrations or list profiles. They load the
-library of Windows Installer but never ask it about products. Two ignored tests
-need an elevated terminal. Each creates temporary keys in both views of
-`HKLM\SOFTWARE`, named `sw5b-` plus 16 random hex digits, and removes them
-after use. If a test is killed, restarting Windows discards the temporary keys.
+library of Windows Installer but never ask it about products. Three ignored tests
+need an elevated terminal. Each creates temporary keys in `HKLM\SOFTWARE`, named
+`sw5b-` plus 16 random hex digits, and removes them after use. Two use both views.
+The third uses only the 64-bit view, to check that a change while looking for users
+is noticed. It never lists or opens a profile. If a test is killed, restarting
+Windows discards the temporary keys.
 
 ```powershell
 cargo test --locked -p stillwatch-collector real_keys -- --ignored

@@ -1,4 +1,5 @@
-//! Tests with made-up users. None of them lists or opens a profile.
+//! Tests with made-up users. None of them lists or opens a profile. The test that
+//! creates a key is ignored by default.
 
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
@@ -8,17 +9,18 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_KEY_DELETED};
+use windows_sys::Win32::System::Registry::REG_SZ;
 
 use super::{
     Hint, NextSweep, User, UserEvent, UserMonitor, Users, check_users, go_on, monitor_users, pause,
 };
 use crate::monitor::Visit;
-use crate::sys::fixture::handle_count;
+use crate::sys::fixture::{Fixture, handle_count, random_name};
 use crate::sys::{self, Key};
 use crate::tests::{COMPLETE, stopped, values};
 use crate::{
     Candidate, Discovery, KeyFailure, ListFailure, Outcome, Registration, Scope, Sid, Source, Stop,
-    Value, utf16,
+    Value, View, open_watched, utf16,
 };
 
 const GAPS: Outcome = Outcome {
@@ -465,4 +467,42 @@ fn the_list_of_users_is_watched_with_a_handle_of_its_own() {
     let after = handle_count();
     assert!(after < before + 250, "{before} handles became {after}");
     assert!(sys::users().stamp().is_ok(), "the shared key still works");
+}
+
+/// Uses a temporary key in place of `HKEY_USERS`, and finds no users.
+#[test]
+#[ignore = "needs elevation and creates volatile keys in HKLM\\SOFTWARE"]
+fn real_keys_that_change_during_a_discovery_cause_another_one_soon() {
+    let name = random_name();
+    let child = utf16("child");
+    let mut fixture = Fixture::new(&name, View::Bits64);
+    fixture.add(&child, None, &[]);
+
+    let stop = sys::Event::new().expect("create event");
+    let discoveries = Cell::new(0);
+    let start = Instant::now();
+    // If the change is missed, the sweep after 60 seconds ends this too.
+    let result = monitor_users(
+        &stop,
+        || Ok(open_watched(&["SOFTWARE"], &name, View::Bits64).expect("watch the key")),
+        || {
+            discoveries.set(discoveries.get() + 1);
+            if discoveries.get() == 1 {
+                fixture.set_value(&child, "DisplayName", REG_SZ, b"a\0\0\0");
+            } else {
+                stop.set().expect("stop");
+            }
+            Discovery {
+                candidates: Vec::new(),
+                profile_list: Ok(()),
+                users: Ok(()),
+            }
+        },
+        |_| unreachable!(),
+        |_, _| unreachable!(),
+        |_| {},
+    );
+    let elapsed = start.elapsed();
+    assert_eq!((result, discoveries.get()), (Ok(()), 2));
+    assert!(elapsed < PATIENCE, "{elapsed:?}");
 }

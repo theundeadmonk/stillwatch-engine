@@ -331,10 +331,12 @@ local Application log, and starts about 150 milliseconds after the first one.
 - An event is only a hint. The monitor never looks at what it says. Failed installations
   are logged too, and other programs can write such events. None of this tells what was
   installed, updated or removed.
-- Not every account may read that log. The monitor reports the error code and then only
-  relies on reading everything about once a minute. It asks again each time.
-- If a list changed or failed for any reason but access, the monitor tries again after one
-  second. Repeated problems can stretch that to a minute.
+- Not every account may read that log. The monitor then reports the error code and reads
+  everything about once a minute, or sooner for the retries below. It asks again each time.
+- The monitor tries again after one second if a list of users changed while it was read, a
+  product code appeared twice or Windows could not list the next product for any reason but
+  denied access. Repeated problems can stretch that to a minute. Any other problem waits
+  for the next usual reading or event.
 - After any work it pauses for ten times as long as that took, for at least a second and
   at most a minute.
 - These times can slip during sleep, slow answers from Windows or a slow callback.

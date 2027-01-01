@@ -31,8 +31,10 @@ pub enum MsiEvent {
     ///
     /// The second value tells whether Windows accepted the request to report events of
     /// Windows Installer. With an error code, such as when this account may not read the
-    /// log, this sweep is only followed by the usual one after about a minute. `Ok` does
-    /// not prove that any event will be noticed.
+    /// log, no event can bring the next sweep forward. It then comes after about a minute,
+    /// or sooner after one of the few problems that are
+    /// [retried early](MsiMonitor#when-everything-is-read-again). `Ok` does not prove that
+    /// any event will be noticed.
     Discovery(Discovery, Result<(), u32>),
     /// A new pass over this scope starts from nothing.
     Begin(Scope),
@@ -88,9 +90,10 @@ pub enum MsiEvent {
 /// - About 150 ms after the first event that Windows Installer writes to the local
 ///   Application log since the last sweep began, including during it. Events until the
 ///   next sweep are covered by that one.
-/// - If a product code was repeated, a list of products failed for any reason but access,
-///   or a list of users changed while it was read, 1 second after that sweep. Each further
-///   such sweep in a row doubles this, up to 60 seconds. Events can still come first.
+/// - 1 second after a sweep with [`ListFailure::Changed`], [`Stop::Repeated`], or
+///   [`Stop::Enumeration`] with any code but `ERROR_ACCESS_DENIED`. Each further such
+///   sweep in a row doubles this, up to 60 seconds. This works without events, but they
+///   can still come first. No other problem is retried early.
 ///
 /// To limit the load, there is always a pause of ten times as long as the sweep took, of
 /// at least 1 second and at most 60 seconds. The time that the callback takes counts too.
@@ -105,7 +108,7 @@ pub enum MsiEvent {
 ///   event, which causes a new sweep after the pause at most.
 /// - Steps between two passes are not seen.
 /// - Access to the log depends on the account and its settings. Without it, changes are
-///   only found about once a minute.
+///   only found about once a minute, or by an early retry as described above.
 /// - The first sweep that asks for events loads `wevtapi.dll` from the system directory.
 ///   It stays loaded until the process ends, once for all monitors.
 pub struct MsiMonitor {

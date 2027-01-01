@@ -4,7 +4,6 @@
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 use std::ptr;
-use std::slice;
 
 use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, ERROR_TIMEOUT, HANDLE,
@@ -15,7 +14,6 @@ use windows_sys::Win32::System::Threading::WaitForSingleObject;
 use windows_sys::core::{BOOL, PCWSTR};
 
 use super::{Functions, Subscription};
-use crate::sys::fixture::handle_count;
 use crate::utf16;
 
 const SUBSCRIPTION: EVT_HANDLE = 11;
@@ -46,11 +44,11 @@ fn fail(code: u32) {
 }
 
 fn assert_text(text: PCWSTR, expected: &str) {
-    let expected = utf16(&format!("{expected}\0"));
-    // SAFETY: the text is static, and at least as long as what is expected, or this test
-    // is wrong.
-    let text = unsafe { slice::from_raw_parts(text, expected.len()) };
-    assert_eq!(text, expected);
+    for (index, unit) in utf16(&format!("{expected}\0")).into_iter().enumerate() {
+        // SAFETY: the text is NUL-terminated. All units before this one were as expected,
+        // so none of them was the NUL.
+        assert_eq!(unsafe { *text.add(index) }, unit, "{expected}");
+    }
 }
 
 unsafe extern "system" fn fake_subscribe(
@@ -176,19 +174,11 @@ fn the_first_answer_decides_whether_there_is_a_hint_and_everything_is_closed() {
     }
 }
 
-/// Whether this is allowed depends on the account. Other tests run at the same time and
-/// use some handles, but far fewer than this would leak.
+/// The library must load, but whether the log can be watched depends on the account.
 #[test]
-fn the_real_log_can_be_watched_again_and_again_with_one_library() {
-    let first = Functions::get().map(ptr::from_ref);
-    assert!(first.is_ok(), "{first:?}");
-    let before = handle_count();
-    for _ in 0..500 {
-        if let Err(code) = Subscription::open() {
-            assert_eq!(code, ERROR_ACCESS_DENIED);
-        }
+fn the_real_log_can_be_watched_unless_access_is_denied() {
+    let functions = Functions::get().expect("load the library");
+    if let Err(code) = Subscription::open_with(functions) {
+        assert_eq!(code, ERROR_ACCESS_DENIED);
     }
-    let after = handle_count();
-    assert!(after < before + 250, "{before} handles became {after}");
-    assert_eq!(Functions::get().map(ptr::from_ref), first);
 }

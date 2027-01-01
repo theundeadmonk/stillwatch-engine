@@ -1,5 +1,5 @@
-//! Thin wrappers around the Windows calls. All unsafe code is here and, for
-//! tests, in `fixture`.
+//! Thin wrappers around the Windows calls. All unsafe code is here, in `installer`
+//! and, for tests, in `fixture`.
 
 use std::io;
 use std::mem::ManuallyDrop;
@@ -22,6 +22,7 @@ use crate::{KeyFailure, View, utf16};
 
 #[cfg(test)]
 pub mod fixture;
+pub mod installer;
 
 pub const READ_VALUES: REG_SAM_FLAGS = KEY_QUERY_VALUE;
 pub const LIST: REG_SAM_FLAGS = KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS;

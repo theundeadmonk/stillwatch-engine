@@ -1,6 +1,7 @@
 //! Reads the software registrations that Windows keeps for the whole machine and
-//! for single users, and finds the user profiles to try. Nothing uses this yet, and
-//! the `stillwatch-collector` program does not either.
+//! for single users, and finds the user profiles to try. It can also read the
+//! products that Windows Installer knows. Nothing uses this yet, and the
+//! `stillwatch-collector` program does not either.
 //!
 //! [`read_machine_registrations`] reads the direct subkeys of
 //! `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall` in one registry
@@ -11,11 +12,17 @@
 //! share. [`discover_profiles`] finds the users to call it for. Both have more
 //! limits of their own. Users are never read automatically.
 //!
-//! This only reads. It never follows registry links, expands or interprets values,
-//! looks at the paths in them or runs anything. Everything it gives is untrusted
-//! and can be private.
+//! [`msi`] asks Windows Installer instead of reading these keys. It is separate, has
+//! its own types and limits, and is never compared with them here.
+//!
+//! This only reads. It never follows registry links, expands or interprets registry
+//! values, looks at the paths in them or runs any program it finds. Everything it
+//! gives is untrusted and can be private.
 //!
 //! # Limits
+//!
+//! These are the limits of the registry readers. Those of Windows Installer are in
+//! [`msi`].
 //!
 //! - These are registrations, not installed software. Some programs register
 //!   nothing, and entries can be stale or false.
@@ -46,6 +53,7 @@ use sys::{Found, Key};
 pub use profiles::{Candidate, Discovery, ListFailure, Sid, Source, discover_profiles};
 pub use users::read_user_registrations;
 
+pub mod msi;
 mod profiles;
 #[allow(unsafe_code)]
 mod sys;

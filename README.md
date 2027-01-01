@@ -3,11 +3,17 @@
 Stillwatch is planned as a protected, offline inventory of the software on a
 Windows PC. **It does not collect anything yet.**
 
-The current version contains one program, `stillwatch-collector`, which can only
-report its version. Any other use prints a short notice and exits with code 2.
+The current version contains two programs:
 
-Two internal libraries prepare for storing that inventory. The collector does
-not use either yet, and neither adds a service or installer.
+- `stillwatch-collector` can only report its version. Any other use prints a
+  short notice and exits with code 2.
+- `stillwatch-writer` is a Windows service that checks its own restrictions and
+  the empty database, then stops. It saves nothing. **Nothing installs it yet**,
+  and started in any other way it only prints a short notice and exits with
+  code 2. See [The writer service](#the-writer-service).
+
+Two internal libraries prepare for storing the inventory. The collector uses
+neither. The writer only uses them to verify an existing database.
 
 `stillwatch-directory` can create and lock the protected directory meant to hold
 the database: `StillwatchData` at the root of the drive Windows runs from. It
@@ -52,12 +58,11 @@ it, and Windows can reuse a file identity after the file is deleted. See the
 documentation of [the directory and record](crates/stillwatch-directory/src/lib.rs)
 and [the database](crates/stillwatch-storage/src/lib.rs) for all the limits.
 
-### Access for the planned writer service
+### Access for the writer service
 
-A later version will add a separate, restricted service to maintain the database,
-so that everyday writes need no administrator rights. That service does not exist
-yet. For now, new directories, databases and keys only give its account,
-`NT SERVICE\StillwatchWriter`, the access it will need:
+A separate, restricted service is meant to maintain the database, so that
+everyday writes need no administrator rights. New directories, databases and keys
+give its account, `NT SERVICE\StillwatchWriter`, only the access it will need:
 
 - List the directory and add files to it, but not folders.
 - Read and write the database, but not delete it.
@@ -78,13 +83,55 @@ finish in this order, which the libraries do not check:
 
 Once the service has ever run, elevated programs must never open the database or
 the files next to it with SQLite again, even if the service is stopped. The
-service could have changed them. For the same reason, `stillwatch-storage` must
-only be used before the service is registered.
+service could have changed them. From then on, only the service itself may verify
+the database, after checking its own restrictions.
 
 These permissions do not prove which program is using the account, and do not
 protect the contents if the service is compromised. It could then change the
 database, add files, attributes or data streams, and possibly add hard links or
 reparse data that make later verification fail.
+
+### The writer service
+
+`stillwatch-writer` does one check each time Windows starts it as a service, then
+stops. It takes no options and ignores all arguments. There is no installer, and
+no supported way to register it yet.
+
+It first checks its own access token and opens the database only if all of this
+is true:
+
+- It runs as `NT SERVICE\StillwatchWriter`.
+- It has exactly the restrictions of a service with a restricted service SID.
+- Administrators is not among its groups, not even disabled.
+- Its only privilege is `SeChangeNotifyPrivilege`, and it is enabled.
+
+It then verifies the database as described above, without changing anything. The
+result is the final status of the service. A successful start only means that the
+check began.
+
+| Exit code | Service-specific code | Meaning |
+| --- | --- | --- |
+| 0 | 0 | The token and the database are as expected |
+| 1066 | 1 | Wrong account |
+| 1066 | 2 | Wrong restrictions, or a member of Administrators |
+| 1066 | 3 | Wrong privileges |
+| 1066 | 4 | The token could not be read |
+| 1066 | 5 | The database was refused |
+| 1066 | 6 | Windows did not accept that the service was running |
+
+Any other ending is a failure too. If Windows does not accept the service or its
+final status, the process exits with code 3. The service writes no log and gives
+no further details, but Windows may log that it failed.
+
+A future installer must protect the program, its folder and its registration. It
+must give the service its own process, its virtual account, a restricted service
+SID and only the privilege above. The token check catches mistakes in that setup.
+It does not prove that the installer, the program file or any other process can be
+trusted, and it does not stop an administrator. The restrictions limit what the
+service can write, not what it can read or whether it can use the network.
+
+Another Windows version could give such a service a different token. The writer
+would then refuse to open the database.
 
 ## Build and test
 
@@ -95,6 +142,25 @@ cargo test --locked
 cargo build --release --locked
 .\target\release\stillwatch-collector.exe --version
 ```
+
+On 64-bit x86, [`.cargo/config.toml`](.cargo/config.toml) links the C runtime into
+both programs, so they do not need the Visual C++ Redistributable. Fixes to that
+runtime therefore need a rebuild. Run Cargo inside this repository and leave
+`RUSTFLAGS` unset, because either can bypass this setting. A test checks it. Other
+processor types are not tested.
+
+### Testing the writer service
+
+Normal test runs cover its decisions with made-up tokens and check that it refuses
+to run outside the service manager. They never register a service. One ignored
+test makes real restricted tokens from its own and only reads them. Nothing runs
+with them. Run it from an ordinary terminal that is not elevated:
+
+```powershell
+cargo test --locked -p stillwatch-writer a_real_restricted_token -- --ignored
+```
+
+No test in this repository starts the writer as a real service.
 
 ### Testing the protected directory, record and database
 

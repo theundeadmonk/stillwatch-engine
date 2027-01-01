@@ -1,0 +1,5 @@
+# Link the C runtime into every executable, so that none of them needs the
+# Visual C++ Redistributable. Setting RUSTFLAGS, or running Cargo from outside
+# this repository, bypasses this.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

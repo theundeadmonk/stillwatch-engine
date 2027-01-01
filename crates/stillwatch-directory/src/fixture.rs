@@ -214,14 +214,16 @@ fn is_plain_name(name: &str) -> bool {
     Path::new(name).file_name() == Some(OsStr::new(name))
 }
 
-/// Runs a tool from the Windows directory, never from the search path.
-pub(crate) fn run(program: &str, arguments: &[&str]) {
+/// Runs a tool from the Windows directory, never from the search path, and gives
+/// what it printed.
+pub(crate) fn run(program: &str, arguments: &[&str]) -> Vec<u8> {
     let windows = sys::windows_directory().expect("find Windows");
     let output = Command::new(format!("{windows}\\System32\\{program}"))
         .args(arguments)
         .output()
         .expect("run Windows tool");
     assert!(output.status.success(), "{program} failed");
+    output.stdout
 }
 
 /// Lets someone else test access to the fixture. See the README.

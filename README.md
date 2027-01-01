@@ -10,12 +10,11 @@ Two internal libraries prepare for storing that inventory. The collector does
 not use either yet, and neither adds a service or installer.
 
 `stillwatch-directory` can create and lock the protected directory meant to hold
-the database: `StillwatchData` at the root of the drive Windows runs from. The
-directory's DACL grants access only to SYSTEM and Administrators, but other
-users may see its name when listing the drive root. It needs a fixed NTFS drive
-with safe root permissions, and trusted, elevated setup code. It never adopts or
-repairs an existing entry, so any user who can add folders to the drive root can
-block setup by taking the name first.
+the database: `StillwatchData` at the root of the drive Windows runs from. It
+needs a fixed NTFS drive with safe root permissions, and trusted, elevated setup
+code. It never adopts or repairs an existing entry, so any user who can add
+folders to the drive root can block setup by taking the name first. Other users
+may see the directory's name when listing the drive root.
 
 `stillwatch-storage` can create an empty, versioned SQLite database in that
 directory or verify an existing one. Neither operation takes a path. There are
@@ -40,6 +39,8 @@ attention:
   because Windows does not write the registry and the disk together.
 - **System Restore, backups and disk copies** can bring back only one of the two
   or give the files new identities. Verification then refuses them.
+- **Directories and keys from earlier builds** lack the service account's
+  permissions described below. They are refused and never upgraded.
 
 Only one call can use the directory at a time, and none of them wait. A second
 setup is refused. Verification during another call reports that the database is
@@ -50,6 +51,40 @@ not notice edits made inside the original file or an older version restored over
 it, and Windows can reuse a file identity after the file is deleted. See the
 documentation of [the directory and record](crates/stillwatch-directory/src/lib.rs)
 and [the database](crates/stillwatch-storage/src/lib.rs) for all the limits.
+
+### Access for the planned writer service
+
+A later version will add a separate, restricted service to maintain the database,
+so that everyday writes need no administrator rights. That service does not exist
+yet. For now, new directories, databases and keys only give its account,
+`NT SERVICE\StillwatchWriter`, the access it will need:
+
+- List the directory and add files to it, but not folders.
+- Read and write the database, but not delete it.
+- Delete files it created itself, such as SQLite journals.
+- Read the registry record, but not change it.
+
+It cannot change the permissions of the directory, the database or the key.
+SYSTEM and Administrators keep full control, and nobody else gets access.
+
+The account's access starts as soon as the directory exists. Setup must therefore
+finish in this order, which the libraries do not check:
+
+1. Take exclusive control of the installation. Establish that the service name is
+   unused and that no process or token can still act as its account.
+2. Create the database and finish any verification. This includes checking the
+   result if creation reports that the record is unconfirmed.
+3. Only then register or start the service.
+
+Once the service has ever run, elevated programs must never open the database or
+the files next to it with SQLite again, even if the service is stopped. The
+service could have changed them. For the same reason, `stillwatch-storage` must
+only be used before the service is registered.
+
+These permissions do not prove which program is using the account, and do not
+protect the contents if the service is compromised. It could then change the
+database, add files, attributes or data streams, and possibly add hard links or
+reparse data that make later verification fail.
 
 ## Build and test
 
@@ -72,8 +107,10 @@ cargo test --locked -p stillwatch-directory system_root -- --ignored
 
 The others need an elevated terminal. They create and remove entries at the
 drive root and keys in `HKLM\SOFTWARE`, both named `sw2b-` plus 16 random hex
-digits, and never use `StillwatchData`. Each test removes only what it created.
-If a test is killed, remove any leftover entry and key by hand.
+digits, and never use `StillwatchData`. They have the same permissions as the real
+ones, including those for the service account, but no test registers a service.
+Each test removes only what it created. If a test is killed, remove any leftover
+entry and key by hand.
 
 ```powershell
 cargo test --locked -p stillwatch-directory a_real_directory -- --ignored --nocapture

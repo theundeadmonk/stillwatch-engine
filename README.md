@@ -12,7 +12,11 @@ The current version contains two programs:
   and started in any other way it only prints a short notice and exits with
   code 2. See [The writer service](#the-writer-service).
 
-Two internal libraries prepare for storing the inventory. The collector uses
+An internal library can read the software registrations of the whole machine,
+but no program uses it yet. See
+[Reading software registrations](#reading-software-registrations).
+
+Two more internal libraries prepare for storing the inventory. The collector uses
 neither. The writer only uses them to verify an existing database.
 
 `stillwatch-directory` can create and lock the protected directory meant to hold
@@ -133,6 +137,32 @@ service can write, not what it can read or whether it can use the network.
 Another Windows version could give such a service a different token. The writer
 would then refuse to open the database.
 
+## Reading software registrations
+
+The library in `stillwatch-collector` reads the entries directly below
+`HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall`. Windows keeps
+separate 64-bit and 32-bit views of this key. Each call reads one of them and
+gives the entries one at a time, without merging, filtering or saving them.
+
+For each entry it gives the exact name of the key and the exact type and bytes of
+nine values, such as `DisplayName` and `Publisher`. It only reads. It never
+follows registry links, opens the paths it finds or runs anything.
+
+Whatever could not be read is reported, not skipped silently. That includes
+entries without access, registry links and values over 1 MiB. A pass ends early if
+Windows reports a change to the key or anything below it. It is not repeated.
+
+Even a complete pass has limits:
+
+- It lists registrations, not installed software. Some programs register nothing,
+  and entries can be stale or false.
+- It does not cover programs registered only for one user.
+- It is not a snapshot. Restoring or replacing a key can go unnoticed, so an entry
+  that was not seen is never proof that it was removed.
+
+See [the library's documentation](crates/stillwatch-collector/src/lib.rs) for
+details.
+
 ## Build and test
 
 You need 64-bit Windows and stable Rust with the MSVC toolchain.
@@ -148,6 +178,18 @@ both programs, so they do not need the Visual C++ Redistributable. Fixes to that
 runtime therefore need a rebuild. Run Cargo inside this repository and leave
 `RUSTFLAGS` unset, because either can bypass this setting. A test checks it. Other
 processor types are not tested.
+
+### Testing the registration reader
+
+Normal test runs use made-up answers and read a few keys that every Windows
+system has. They never read the real registrations. One ignored test needs an
+elevated terminal. It creates a key in each view of `HKLM\SOFTWARE`, named `sw5b-`
+plus 16 random hex digits, and removes both again. If the test is killed, remove
+them by hand or restart Windows, which discards them.
+
+```powershell
+cargo test --locked -p stillwatch-collector real_keys -- --ignored
+```
 
 ### Testing the writer service
 

@@ -3,3 +3,13 @@ name = "stillwatch-collector"
 version = "0.1.0"
 edition = "2024"
 publish = false
+
+[dependencies]
+windows-sys = { version = "0.101.0", features = [
+    "Win32_Security",
+    "Win32_System_Registry",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Security_Authorization"] }

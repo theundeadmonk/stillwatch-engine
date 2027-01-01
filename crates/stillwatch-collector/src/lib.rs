@@ -8,6 +8,9 @@
 //! view. Call it once for each [`View`]. The two can hold different entries with
 //! the same name, so results are never merged or compared here.
 //!
+//! [`MachineMonitor`] reads both views and then again after changes, until it is
+//! stopped. It gives complete new passes and never says what changed.
+//!
 //! [`read_user_registrations`] reads the same key of one user, which both views
 //! share. [`discover_profiles`] finds the users to call it for. Both have more
 //! limits of their own. Users are never read automatically.
@@ -50,9 +53,11 @@ use windows_sys::Win32::Foundation::{
 
 use sys::{Found, Key};
 
+pub use monitor::{MachineEvent, MachineMonitor, StopHandle};
 pub use profiles::{Candidate, Discovery, ListFailure, Sid, Source, discover_profiles};
 pub use users::read_user_registrations;
 
+mod monitor;
 pub mod msi;
 mod profiles;
 #[allow(unsafe_code)]
@@ -166,7 +171,7 @@ impl KeyFailure {
 
 /// How a pass over one view or one user ended.
 #[must_use]
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Outcome {
     /// `Ok` only if the list was read to its end and the checks noticed no change.
     /// Registrations can still have gaps.
@@ -194,7 +199,8 @@ pub enum Stop {
     Ancestor(KeyFailure),
     /// `Uninstall` itself could not be opened.
     Uninstall(KeyFailure),
-    /// Changes could not be detected. Windows gave this error code.
+    /// Changes could not be detected, or a [`MachineMonitor`] could not check whether
+    /// to stop. Windows gave this error code.
     Watch(u32),
     /// The next subkey could not be listed, or the list of a user could not be
     /// checked for changes. Windows gave this error code, or its answer was unusable.
@@ -226,15 +232,20 @@ fn read_subkeys(
     view: View,
     visit: impl FnMut(Registration) -> ControlFlow<()>,
 ) -> Outcome {
-    let parent = match open_watched(ancestors, leaf, view) {
-        Ok(parent) => parent,
-        Err(stop) => {
-            return Outcome {
-                end: Err(stop),
-                has_gaps: false,
-            };
-        }
-    };
+    match open_watched(ancestors, leaf, view) {
+        Ok(parent) => visit_watched(&parent, view, visit),
+        Err(stop) => Outcome {
+            end: Err(stop),
+            has_gaps: false,
+        },
+    }
+}
+
+fn visit_watched(
+    parent: &sys::Watched,
+    view: View,
+    visit: impl FnMut(Registration) -> ControlFlow<()>,
+) -> Outcome {
     visit_all(
         view,
         || parent.has_changed(),

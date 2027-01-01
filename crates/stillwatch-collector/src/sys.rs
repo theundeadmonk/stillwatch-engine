@@ -5,6 +5,7 @@ use std::io;
 use std::mem::ManuallyDrop;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::ptr::{null, null_mut};
+use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME,
@@ -16,7 +17,9 @@ use windows_sys::Win32::System::Registry::{
     REG_NOTIFY_CHANGE_SECURITY, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RegCloseKey, RegEnumKeyExW,
     RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW,
 };
-use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+use windows_sys::Win32::System::Threading::{
+    CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+};
 
 use crate::{KeyFailure, View, utf16};
 
@@ -181,20 +184,13 @@ impl Key {
     /// Starts noticing changes to this key and everything below it. Windows ties
     /// this to the calling thread, and `Watched` cannot leave it.
     pub fn watch(self) -> Result<Watched, u32> {
-        // SAFETY: both pointers are optional. The event starts unsignaled and
-        // stays signaled once set.
-        let event = unsafe { CreateEventW(null(), 1, 0, null()) };
-        if event.is_null() {
-            return Err(last_error());
-        }
-        // SAFETY: the call succeeded, so this is a new open handle that nothing
-        // else owns and that `CloseHandle` closes.
-        let event = unsafe { OwnedHandle::from_raw_handle(event) };
+        let event = Event::new()?;
         let changes =
             REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_SECURITY;
         // SAFETY: the key and the event are open. `Watched` closes the key, which
         // ends the notification, before the event.
-        let code = unsafe { RegNotifyChangeKeyValue(self.0, 1, changes, event.as_raw_handle(), 1) };
+        let code =
+            unsafe { RegNotifyChangeKeyValue(self.0, 1, changes, event.0.as_raw_handle(), 1) };
         match code {
             ERROR_SUCCESS => Ok(Watched { key: self, event }),
             code => Err(code),
@@ -210,23 +206,78 @@ impl Drop for Key {
     }
 }
 
-/// A key whose first change since [`Key::watch`] sets an event.
-pub struct Watched {
-    // Fields are dropped in this order.
-    pub key: Key,
-    event: OwnedHandle,
-}
+/// An event without a name that starts unset and stays set once it is.
+pub struct Event(OwnedHandle);
 
-impl Watched {
-    /// Never waits.
-    pub fn has_changed(&self) -> Result<bool, u32> {
+impl Event {
+    pub fn new() -> Result<Self, u32> {
+        // SAFETY: both pointers are optional.
+        let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if event.is_null() {
+            return Err(last_error());
+        }
+        // SAFETY: the call succeeded, so this is a new open handle that nothing
+        // else owns and that `CloseHandle` closes.
+        Ok(Self(unsafe { OwnedHandle::from_raw_handle(event) }))
+    }
+
+    pub fn set(&self) -> Result<(), u32> {
         // SAFETY: the event is open.
-        match unsafe { WaitForSingleObject(self.event.as_raw_handle(), 0) } {
+        match unsafe { SetEvent(self.0.as_raw_handle()) } {
+            0 => Err(last_error()),
+            _ => Ok(()),
+        }
+    }
+
+    /// Never waits.
+    pub fn is_set(&self) -> Result<bool, u32> {
+        // SAFETY: the event is open.
+        match unsafe { WaitForSingleObject(self.0.as_raw_handle(), 0) } {
             WAIT_OBJECT_0 => Ok(true),
             WAIT_TIMEOUT => Ok(false),
             _ => Err(last_error()),
         }
     }
+}
+
+/// A key whose first change since [`Key::watch`] sets an event.
+pub struct Watched {
+    // Fields are dropped in this order.
+    pub key: Key,
+    event: Event,
+}
+
+impl Watched {
+    /// Never waits.
+    pub fn has_changed(&self) -> Result<bool, u32> {
+        self.event.is_set()
+    }
+}
+
+/// Waits until `stop` is set, one of the keys changes or the time is over. Does not
+/// tell which, because more than one can be true.
+pub fn wait<'a>(
+    stop: &Event,
+    watched: impl Iterator<Item = &'a Watched>,
+    timeout: Duration,
+) -> Result<(), u32> {
+    let mut handles = vec![stop.0.as_raw_handle()];
+    handles.extend(watched.map(|watched| watched.event.0.as_raw_handle()));
+    let count = u32::try_from(handles.len()).map_err(|_| ERROR_INVALID_DATA)?;
+    // SAFETY: `handles` has `count` handles, and the events they belong to are
+    // borrowed for the whole call, so they stay open.
+    match unsafe { WaitForMultipleObjects(count, handles.as_ptr(), 0, milliseconds(timeout)) } {
+        WAIT_TIMEOUT => Ok(()),
+        index if index < WAIT_OBJECT_0 + count => Ok(()),
+        _ => Err(last_error()),
+    }
+}
+
+/// Rounds up, so that a wait does not end just before its time, and never gives
+/// `INFINITE`.
+pub fn milliseconds(time: Duration) -> u32 {
+    u32::try_from(time.as_nanos().div_ceil(1_000_000))
+        .map_or(INFINITE - 1, |ms| ms.min(INFINITE - 1))
 }
 
 /// Trusts the length only if the NUL that Windows adds is where it should be.

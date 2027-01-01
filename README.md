@@ -12,8 +12,8 @@ The current version contains two programs:
   and started in any other way it only prints a short notice and exits with
   code 2. See [The writer service](#the-writer-service).
 
-An internal library can read the software registrations of the whole machine,
-but no program uses it yet. See
+An internal library can read the software registrations of the whole machine and
+find user profiles that could have their own, but no program uses it yet. See
 [Reading software registrations](#reading-software-registrations).
 
 Two more internal libraries prepare for storing the inventory. The collector uses
@@ -163,6 +163,35 @@ Even a complete pass has limits:
 See [the library's documentation](crates/stillwatch-collector/src/lib.rs) for
 details.
 
+### Finding user profiles
+
+Programs can also be registered for one user. Nothing reads those registrations
+yet. As a first step, `discover_profiles` finds the profiles to try. It lists the
+names in two places:
+
+- `HKLM\SOFTWARE\Microsoft\Windows NT\CurrentVersion\ProfileList`, where Windows
+  keeps the profiles it knows.
+- `HKEY_USERS`, where Windows loads profiles in use.
+
+For each SID it reports which of the two had it and whether the key of that user
+could be opened. It also reports separately whether each list could be read to the
+end without a noticed change. It reads nothing inside a profile, loads none and
+keeps no key open. Call it again for a newer answer.
+
+These are only hints about what to try:
+
+- This is not a list of all accounts. Accounts without a profile are missing, and
+  entries can be stale.
+- It skips names that do not have the exact form of a local, domain or Microsoft
+  Entra user's SID, such as SYSTEM, service accounts and `.bak` entries.
+- A loaded profile does not mean that someone is signed in, and a matching name
+  does not prove whose it is.
+- Access can change at once and depends on the account running the program. A
+  reader must always try. A user whose key is missing or refused can still have
+  software.
+- It is not a snapshot, and changes can go unnoticed. A profile that was not
+  listed is never proof that it was removed.
+
 ## Build and test
 
 You need 64-bit Windows and stable Rust with the MSVC toolchain.
@@ -182,7 +211,7 @@ processor types are not tested.
 ### Testing the registration reader
 
 Normal test runs use made-up answers and read a few keys that every Windows
-system has. They never read the real registrations. One ignored test needs an
+system has. They never read the real registrations or list profiles. One ignored test needs an
 elevated terminal. It creates a key in each view of `HKLM\SOFTWARE`, named `sw5b-`
 plus 16 random hex digits, and removes both again. If the test is killed, remove
 them by hand or restart Windows, which discards them.

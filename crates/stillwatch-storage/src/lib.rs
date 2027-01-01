@@ -8,21 +8,25 @@
 //! # Caller obligations
 //!
 //! The [obligations of `stillwatch-directory`](stillwatch_directory#caller-obligations)
-//! apply for the whole call: trusted, elevated setup code that is not
-//! impersonating anyone, stable drive letters, the normal machine registry and
-//! no interference from other privileged programs. The process token must not
-//! change either, because it decides who owns the files that SQLite creates.
-//! Use [`create_new`] only for a known first installation.
+//! apply for the whole call: a permitted caller that is not impersonating
+//! anyone, stable drive letters, the normal machine registry and no interference
+//! from other privileged programs. The process token must not change either,
+//! because it decides who owns the files that SQLite creates.
 //!
-//! Use both functions only before the `StillwatchWriter` service is registered.
-//! Its account can write to the database and add files next to it as soon as
-//! they exist. Setup must first establish that nothing can act as that account,
-//! then finish creation and any verification before it registers the service.
+//! Trusted, elevated setup code may use both functions, but only during a known
+//! first installation and before the `StillwatchWriter` service is registered.
+//! The service's account can write to the database and add files next to it as
+//! soon as they exist. Setup must first establish that nothing can act as that
+//! account, then finish creation and any verification before it registers the
+//! service.
 //!
 //! Once the service has ever run, the database and any files next to it are
 //! untrusted input, even if it is now stopped. Elevated code must never open them
-//! with SQLite again, so it must not call [`verify_existing`] either. This is not
-//! checked.
+//! with SQLite again, so it must not call [`verify_existing`] either. From then
+//! on only the service may call it, after checking that its own token is the
+//! restricted one it should have. `stillwatch-writer` does that.
+//!
+//! None of this is checked here.
 //!
 //! # Safeguards
 //!
@@ -175,7 +179,8 @@ pub fn create_new() -> Result<(), Error> {
 /// changing anything.
 ///
 /// The caller must meet the [caller obligations](crate#caller-obligations). In
-/// particular, this is only for setup before the service is registered.
+/// particular, this is only for setup before the service is registered, and
+/// later for the service itself once it has checked its own token.
 pub fn verify_existing() -> Result<(), Error> {
     verify_recorded(open_recorded())
 }

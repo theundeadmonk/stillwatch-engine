@@ -8,9 +8,9 @@
 //!
 //! Only SYSTEM, Administrators and one fixed service account get access. Other
 //! users may still see the directory's name when listing the drive root. The
-//! account is `NT SERVICE\StillwatchWriter`, for a planned service that will
-//! maintain the database with few rights. Nothing here installs, starts or
-//! checks that service.
+//! account is `NT SERVICE\StillwatchWriter`, for the `stillwatch-writer` service,
+//! which is meant to maintain the database with few rights. Nothing here
+//! installs, starts or checks that service.
 //!
 //! | Object | SYSTEM and Administrators | Service account |
 //! | --- | --- | --- |
@@ -38,9 +38,15 @@
 //!
 //! # Caller obligations
 //!
-//! Call these functions only from trusted, elevated setup code that is not
-//! impersonating another user, and only before the service is registered. Its
-//! account has access from the moment the directory exists, so setup must:
+//! There are two kinds of caller, and neither may impersonate another user:
+//!
+//! - Trusted, elevated setup code, only during a known first installation and
+//!   before the service is registered. It may call both functions.
+//! - The service itself, later. It may only call [`open_recorded`], and only after
+//!   it has checked that its own token is the restricted one it should have.
+//!
+//! The service account has access from the moment the directory exists, so setup
+//! must:
 //!
 //! 1. Have exclusive control of the installation, and establish that the service
 //!    name is unused and that no process or token can still act as its account.
@@ -53,7 +59,7 @@
 //!
 //! Once the service has ever run, its account may have changed the files, even if
 //! it is now stopped. Elevated code must treat them as untrusted input and never
-//! parse them.
+//! parse them again.
 //!
 //! Drive letters must not be remapped, and the process must see the normal
 //! machine registry, without overrides or redirection. `HKLM\SOFTWARE` must have

@@ -8,14 +8,15 @@ use std::ptr::{null, null_mut};
 use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
-    ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, FILETIME,
-    WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_INVALID_HANDLE, ERROR_NO_MORE_ITEMS,
+    ERROR_SUCCESS, FILETIME, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_ENUMERATE_SUB_KEYS, KEY_NOTIFY, KEY_QUERY_VALUE,
     KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_LINK, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
-    REG_NOTIFY_CHANGE_SECURITY, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RegCloseKey, RegEnumKeyExW,
-    RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryInfoKeyW, RegQueryValueExW,
+    REG_NOTIFY_CHANGE_SECURITY, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RegCloseKey,
+    RegConnectRegistryW, RegEnumKeyExW, RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryInfoKeyW,
+    RegQueryValueExW,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
@@ -49,7 +50,7 @@ pub struct Found {
 
 /// Two values that differ show that a key changed. Equal ones do not prove that
 /// it stayed the same.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Stamp {
     /// The number of direct subkeys.
     pub subkeys: u32,
@@ -60,6 +61,23 @@ pub struct Stamp {
 /// Gives `HKEY_USERS`. It is predefined and only borrowed, so it is never closed.
 pub fn users() -> ManuallyDrop<Key> {
     ManuallyDrop::new(Key(HKEY_USERS))
+}
+
+/// Opens `HKEY_USERS` of this computer with a handle of its own. Closing that ends
+/// its notification, which is not possible with the predefined key.
+pub fn connect_users() -> Result<Key, u32> {
+    let mut key = null_mut();
+    // SAFETY: without a name this means the local computer, `HKEY_USERS` is
+    // predefined, and `key` is writable.
+    let code = unsafe { RegConnectRegistryW(null(), HKEY_USERS, &mut key) };
+    if code != ERROR_SUCCESS {
+        return Err(code);
+    }
+    // All predefined keys have this bit. They are shared, so one must never be closed.
+    if key.is_null() || key as usize & 0x8000_0000 != 0 {
+        return Err(ERROR_INVALID_HANDLE);
+    }
+    Ok(Key(key))
 }
 
 impl Key {
@@ -148,7 +166,7 @@ impl Key {
         match code {
             ERROR_SUCCESS => Ok(Stamp {
                 subkeys,
-                written: u64::from(written.dwHighDateTime) << 32 | u64::from(written.dwLowDateTime),
+                written: filetime(written),
             }),
             code => Err(code),
         }
@@ -156,10 +174,18 @@ impl Key {
 
     /// Gives the exact name of the subkey at `index`, or `None` after the last.
     pub fn subkey_name(&self, index: u32) -> Result<Option<Vec<u16>>, u32> {
+        Ok(self.subkey(index)?.map(|(name, _)| name))
+    }
+
+    /// Also gives when that subkey was last written, like [`Stamp::written`], without
+    /// opening it.
+    pub fn subkey(&self, index: u32) -> Result<Option<(Vec<u16>, u64)>, u32> {
         let mut buffer = [0; NAME_BUFFER];
         let mut length = NAME_BUFFER as u32;
+        let mut written = FILETIME::default();
         // SAFETY: the key is open or predefined, `buffer` has `length` writable
-        // units, `length` is writable, and the null arguments are optional.
+        // units, `length` and `written` are writable, and the null arguments are
+        // optional.
         let code = unsafe {
             RegEnumKeyExW(
                 self.0,
@@ -169,12 +195,12 @@ impl Key {
                 null(),
                 null_mut(),
                 null_mut(),
-                null_mut(),
+                &mut written,
             )
         };
         match code {
             ERROR_SUCCESS => counted_name(&buffer, length)
-                .map(Some)
+                .map(|name| Some((name, filetime(written))))
                 .ok_or(ERROR_INVALID_DATA),
             ERROR_NO_MORE_ITEMS => Ok(None),
             code => Err(code),
@@ -284,6 +310,10 @@ pub fn milliseconds(time: Duration) -> u32 {
 pub fn counted_name(buffer: &[u16; NAME_BUFFER], length: u32) -> Option<Vec<u16>> {
     let length = length as usize;
     (buffer.get(length) == Some(&0)).then(|| buffer[..length].to_vec())
+}
+
+fn filetime(time: FILETIME) -> u64 {
+    u64::from(time.dwHighDateTime) << 32 | u64::from(time.dwLowDateTime)
 }
 
 fn view_flag(view: View) -> REG_SAM_FLAGS {

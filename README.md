@@ -218,8 +218,9 @@ same nine values from the entries directly below
 separate 32-bit view. Each entry says which user, or which view of the whole
 machine, it came from. Entries with the same name are never merged.
 
-Nothing goes through all users automatically. A caller should try each SID once,
-even if a list was incomplete or the key could not be opened before, and keep what
+This reads one user once. [`UserMonitor`](#monitoring-the-registrations-of-users) goes
+through all of them. A caller that does so itself should try each SID once, even if a
+list was incomplete or the key could not be opened before, and keep what
 `discover_profiles` reported next to the results.
 
 An open key can delay Windows when it unloads a profile. By default Windows can
@@ -246,6 +247,39 @@ Beyond the limits above:
 - A complete pass only means that the list was read to its end without a noticed
   change and that no entry had a gap. It does not show that the user is signed in,
   that the entries are current or that one not seen was removed.
+
+### Monitoring the registrations of users
+
+`UserMonitor` finds the users and reads each of them as described above, then reads a
+user again when something seems to have changed. It runs until it is stopped. Like
+`MachineMonitor`, it gives complete new passes, each with how it ended, and does not
+compare them, classify installations or save a history.
+
+Windows only reports that something below `HKEY_USERS` changed, not for whom. After a
+report, or after a minute without one, the monitor looks for users again. It compares
+the names and times of last write of each user's entries with those before the last
+pass, and reads the users for whom something differs. Each time it also gives the new
+result of `discover_profiles` and whether Windows accepted the request to report
+changes. Without that, changes are still looked for about once a minute.
+
+- A stable change is normally read within a few seconds. Everyone else is read again
+  15 minutes after a complete pass, and a minute after one that was not, such as when
+  the profile is not loaded.
+- If a list changes while it is read, the monitor tries again after one second.
+  Repeated interruptions can stretch that to a minute.
+- After any work it pauses for ten times as long as that took, and for at least a
+  second. This limits the load if other programs write to `HKEY_USERS` all the time.
+  The pause is at most a minute after looking for changes and 15 minutes for a user
+  whose registrations take long to read.
+- These times can slip during sleep, slow reads or a slow callback.
+
+It keeps no key of a profile open while it waits or hands over a result, so that Windows
+can unload the profile. A short delay remains possible.
+
+A user who is no longer listed, or whose profile was unloaded, is only not covered for
+now. The caller must keep what was last known about them. It is never proof that
+software was removed. Names and times can also stay the same after a change, which is
+then only noticed by the pass after 15 minutes.
 
 ### Reading the products of Windows Installer
 
@@ -301,10 +335,12 @@ processor types are not tested.
 
 Normal test runs use made-up answers and read a few keys that every Windows
 system has. They never read the real registrations or list profiles. They load the
-library of Windows Installer but never ask it about products. Two ignored tests
-need an elevated terminal. Each creates temporary keys in both views of
-`HKLM\SOFTWARE`, named `sw5b-` plus 16 random hex digits, and removes them
-after use. If a test is killed, restarting Windows discards the temporary keys.
+library of Windows Installer but never ask it about products. Three ignored tests
+need an elevated terminal. Each creates temporary keys in `HKLM\SOFTWARE`, named
+`sw5b-` plus 16 random hex digits, and removes them after use. Two use both views.
+The third uses only the 64-bit view, to check that a change while looking for users
+is noticed. It never lists or opens a profile. If a test is killed, restarting
+Windows discards the temporary keys.
 
 ```powershell
 cargo test --locked -p stillwatch-collector real_keys -- --ignored

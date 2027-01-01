@@ -24,6 +24,7 @@ pub struct Discovery {
 }
 
 /// A profile that may exist. Not `Debug`, because it can be private.
+#[derive(Clone)]
 pub struct Candidate {
     pub sid: Sid,
     pub source: Source,

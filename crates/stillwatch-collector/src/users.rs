@@ -1,5 +1,6 @@
 //! Reads the registrations of one user. See [`read_user_registrations`].
 
+use std::hash::{BuildHasher, Hash, Hasher, RandomState};
 use std::ops::ControlFlow;
 use std::time::SystemTime;
 
@@ -16,6 +17,9 @@ mod tests;
 /// still opened in the same view.
 const VIEW: View = View::Bits64;
 
+/// How many entries [`fingerprint`] looks at before it closes the keys for a moment.
+const CHUNK: u32 = 64;
+
 /// Reads every registration that one user has in `HKEY_USERS` and gives each to
 /// `visit` as soon as it is read, until `visit` breaks.
 ///
@@ -24,7 +28,8 @@ const VIEW: View = View::Bits64;
 /// [`discover_profiles`](crate::discover_profiles), even if a listing failed or
 /// `access` is an error, because that hint can be outdated. Keep what the discovery
 /// reported as well, because a complete pass over each candidate does not make an
-/// incomplete list complete. Nothing here does this for you.
+/// incomplete list complete. [`UserMonitor`](crate::UserMonitor) does all of this, again
+/// and again.
 ///
 /// An open key can delay Windows when it unloads a profile. By default Windows can
 /// force the unload, which makes open keys unusable, but a policy can make it wait
@@ -107,39 +112,21 @@ fn visit_entries<K>(
     mut visit: impl FnMut(Registration) -> ControlFlow<()>,
 ) -> Outcome {
     let mut first = None;
-    // Gives the entry at `index`, or `None` after the last. The list never leaves
-    // this closure, so it is closed before anything is visited.
+    // Gives the entry at `index`, or `None` after the last. The list is closed before
+    // anything is visited.
     let mut read_entry = |index| {
-        let list = open().map_err(|stop| match stop {
-            // It was there before.
-            Stop::Profile(KeyFailure::Missing)
-            | Stop::Ancestor(KeyFailure::Missing)
-            | Stop::Uninstall(KeyFailure::Missing)
-                if first.is_some() =>
-            {
-                Stop::Changed
+        with_list(&mut first, &open, &stamp, |list, first| {
+            match name_at(list, index).map_err(Stop::Enumeration)? {
+                Some(key_name) if index < first.subkeys => Ok(Some(Registration {
+                    scope: Scope::User(sid.clone()),
+                    observed_at: SystemTime::now(),
+                    values: read(list, &key_name),
+                    key_name,
+                })),
+                None if index == first.subkeys => Ok(None),
+                _ => Err(Stop::Changed),
             }
-            stop => stop,
-        })?;
-        let before = stamp(&list).map_err(Stop::Enumeration)?;
-        let first = *first.get_or_insert(before);
-        if before != first {
-            return Err(Stop::Changed);
-        }
-        let entry = match name_at(&list, index).map_err(Stop::Enumeration)? {
-            Some(key_name) if index < first.subkeys => Some(Registration {
-                scope: Scope::User(sid.clone()),
-                observed_at: SystemTime::now(),
-                values: read(&list, &key_name),
-                key_name,
-            }),
-            None if index == first.subkeys => None,
-            _ => return Err(Stop::Changed),
-        };
-        match stamp(&list).map_err(Stop::Enumeration)? {
-            after if after == first => Ok(entry),
-            _ => Err(Stop::Changed),
-        }
+        })
     };
     let mut has_gaps = false;
     let mut visit_each = || {
@@ -156,4 +143,91 @@ fn visit_entries<K>(
     };
     let end = visit_each();
     Outcome { end, has_gaps }
+}
+
+/// Opens the list for `read` and closes it again. Fails if the list differs from
+/// `first`, which is set the first time, before or after that.
+fn with_list<K, T>(
+    first: &mut Option<Stamp>,
+    open: impl Fn() -> Result<K, Stop>,
+    stamp: impl Fn(&K) -> Result<Stamp, u32>,
+    read: impl FnOnce(&K, Stamp) -> Result<T, Stop>,
+) -> Result<T, Stop> {
+    let list = open().map_err(|stop| match stop {
+        // It was there before.
+        Stop::Profile(KeyFailure::Missing)
+        | Stop::Ancestor(KeyFailure::Missing)
+        | Stop::Uninstall(KeyFailure::Missing)
+            if first.is_some() =>
+        {
+            Stop::Changed
+        }
+        stop => stop,
+    })?;
+    let before = stamp(&list).map_err(Stop::Enumeration)?;
+    let first = *first.get_or_insert(before);
+    if before != first {
+        return Err(Stop::Changed);
+    }
+    let result = read(&list, first)?;
+    match stamp(&list).map_err(Stop::Enumeration)? {
+        after if after == first => Ok(result),
+        _ => Err(Stop::Changed),
+    }
+}
+
+/// Gives a number that most likely differs once the registrations of this user do. It
+/// covers only the names of the entries and when each was last written, and opens
+/// none of them. `random` must be the same for numbers that are compared.
+///
+/// This is only a hint. Equal numbers do not prove that nothing changed. Failures are
+/// those of [`read_user_registrations`], or what `go_on` gives, which is asked each
+/// time before the keys are opened.
+pub(crate) fn fingerprint(
+    sid: &Sid,
+    random: &RandomState,
+    go_on: impl Fn() -> Result<(), Stop>,
+) -> Result<u64, Stop> {
+    hash_entries(
+        random,
+        || open_list(&sys::users(), sid.as_str(), &ANCESTORS, UNINSTALL),
+        Key::stamp,
+        Key::subkey,
+        go_on,
+    )
+}
+
+/// The closures stand for the same as in [`visit_entries`].
+fn hash_entries<K>(
+    random: &RandomState,
+    open: impl Fn() -> Result<K, Stop>,
+    stamp: impl Fn(&K) -> Result<Stamp, u32>,
+    entry_at: impl Fn(&K, u32) -> Result<Option<(Vec<u16>, u64)>, u32>,
+    go_on: impl Fn() -> Result<(), Stop>,
+) -> Result<u64, Stop> {
+    let mut hasher = random.build_hasher();
+    let mut first = None;
+    let mut next = 0_u32;
+    loop {
+        go_on()?;
+        let is_end = with_list(&mut first, &open, &stamp, |list, first| {
+            let end = first.subkeys.min(next.saturating_add(CHUNK));
+            for index in next..end {
+                let entry = entry_at(list, index).map_err(Stop::Enumeration)?;
+                entry.ok_or(Stop::Changed)?.hash(&mut hasher);
+            }
+            next = end;
+            if end < first.subkeys {
+                return Ok(false);
+            }
+            first.hash(&mut hasher);
+            match entry_at(list, end).map_err(Stop::Enumeration)? {
+                None => Ok(true),
+                Some(_) => Err(Stop::Changed),
+            }
+        })?;
+        if is_end {
+            return Ok(hasher.finish());
+        }
+    }
 }

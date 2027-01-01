@@ -1,5 +1,5 @@
-//! Reads the registrations for the whole machine again whenever they change. See
-//! [`MachineMonitor`].
+//! Reads registrations again whenever they change. See [`MachineMonitor`] for those of
+//! the whole machine and [`UserMonitor`] for those of users.
 
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::Arc;
@@ -8,8 +8,11 @@ use std::time::{Duration, Instant};
 use crate::sys::{self, Event, Watched};
 use crate::{ANCESTORS, Outcome, Registration, Stop, UNINSTALL, View, open_watched, visit_watched};
 
+pub use users::{UserEvent, UserMonitor};
+
 #[cfg(test)]
 mod tests;
+mod users;
 
 /// From the first change to the next pass, so that one pass covers a short burst.
 const SETTLE: Duration = Duration::from_millis(150);
@@ -106,8 +109,8 @@ pub struct MachineMonitor {
     stop: Arc<Event>,
 }
 
-/// Asks one [`MachineMonitor`] to stop. This can be cloned and used from any thread,
-/// and from the callback.
+/// Asks one [`MachineMonitor`] or [`UserMonitor`] to stop. This can be cloned and used
+/// from any thread, and from the callback.
 #[derive(Clone)]
 pub struct StopHandle {
     stop: Arc<Event>,
@@ -208,7 +211,14 @@ fn monitor_subkeys(
                 has_gaps: false,
             },
         };
-        let outcome = pass(view, || stop.is_set(), read, &mut visit)?;
+        let outcome = pass(
+            MachineEvent::Begin(view),
+            MachineEvent::Registration,
+            |outcome| MachineEvent::End(view, outcome),
+            || stop.is_set(),
+            read,
+            &mut visit,
+        )?;
         slot.schedule.finish(Instant::now(), outcome);
     }
     Ok(())
@@ -216,15 +226,17 @@ fn monitor_subkeys(
 
 type Visit<'a> = &'a mut dyn FnMut(Registration) -> ControlFlow<()>;
 
-/// Gives one pass from `Begin` to `End`. Fails only if `is_stopped` does, and then
-/// after `End`.
-fn pass(
-    view: View,
+/// Gives one pass from `begin` to `end`. Fails only if `is_stopped` does, and then
+/// after `end`.
+fn pass<E>(
+    begin: E,
+    registration: impl Fn(Registration) -> E,
+    end: impl FnOnce(Outcome) -> E,
     is_stopped: impl Fn() -> Result<bool, u32>,
     read: impl FnOnce(Visit) -> Outcome,
-    visit: &mut impl FnMut(MachineEvent),
+    visit: &mut impl FnMut(E),
 ) -> Result<Outcome, u32> {
-    visit(MachineEvent::Begin(view));
+    visit(begin);
     let mut outcome = Outcome {
         end: Ok(()),
         has_gaps: false,
@@ -233,10 +245,10 @@ fn pass(
     let go_on = Ok(false);
     let mut stopped = is_stopped();
     if stopped == go_on {
-        outcome = read(&mut |registration| {
+        outcome = read(&mut |found| {
             stopped = is_stopped();
             if stopped == go_on {
-                visit(MachineEvent::Registration(registration));
+                visit(registration(found));
                 stopped = is_stopped();
             }
             if stopped == go_on {
@@ -257,7 +269,7 @@ fn pass(
             Err(code) => Err(Stop::Watch(code)),
         };
     }
-    visit(MachineEvent::End(view, outcome));
+    visit(end(outcome));
     stopped.map(|_| outcome)
 }
 
@@ -293,6 +305,14 @@ fn first_due([first, second]: &mut [Slot; 2]) -> &mut Slot {
     }
 }
 
+/// How long to wait after this many failures in a row, before counting one more.
+fn back_off(failures: &mut u32) -> Duration {
+    // 64 seconds are already more than the longest.
+    let delay = Duration::from_secs(1 << (*failures).min(6));
+    *failures = failures.saturating_add(1);
+    delay.min(MAX_RETRY)
+}
+
 struct Schedule {
     /// When the next pass should start.
     due: Instant,
@@ -305,10 +325,7 @@ struct Schedule {
 impl Schedule {
     fn finish(&mut self, now: Instant, outcome: Outcome) {
         let delay = if outcome.end.is_err() {
-            // 64 seconds are already more than the longest.
-            let delay = Duration::from_secs(1 << self.failures.min(6));
-            self.failures = self.failures.saturating_add(1);
-            delay.min(MAX_RETRY)
+            back_off(&mut self.failures)
         } else {
             self.failures = 0;
             if outcome.has_gaps { GAP_RETRY } else { REFRESH }

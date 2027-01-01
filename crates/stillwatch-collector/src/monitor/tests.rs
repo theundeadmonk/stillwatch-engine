@@ -152,7 +152,9 @@ fn pass_with(
     let checks = Cell::new(0);
     let (mut begins, mut visited, mut end) = (0, 0, None);
     let returned = pass(
-        View::Bits32,
+        MachineEvent::Begin(View::Bits32),
+        MachineEvent::Registration,
+        |outcome| MachineEvent::End(View::Bits32, outcome),
         || {
             let now = checks.replace(checks.get() + 1);
             if now < at { Ok(false) } else { answer }

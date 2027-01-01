@@ -13,7 +13,8 @@
 //!
 //! [`read_user_registrations`] reads the same key of one user, which both views
 //! share. [`discover_profiles`] finds the users to call it for. Both have more
-//! limits of their own. Users are never read automatically.
+//! limits of their own. [`UserMonitor`] does both again and again until it is
+//! stopped, and reads a user when something seems to have changed.
 //!
 //! [`msi`] asks Windows Installer instead of reading these keys. It is separate, has
 //! its own types and limits, and is never compared with them here.
@@ -53,7 +54,7 @@ use windows_sys::Win32::Foundation::{
 
 use sys::{Found, Key};
 
-pub use monitor::{MachineEvent, MachineMonitor, StopHandle};
+pub use monitor::{MachineEvent, MachineMonitor, StopHandle, UserEvent, UserMonitor};
 pub use profiles::{Candidate, Discovery, ListFailure, Sid, Source, discover_profiles};
 pub use users::read_user_registrations;
 
@@ -199,8 +200,8 @@ pub enum Stop {
     Ancestor(KeyFailure),
     /// `Uninstall` itself could not be opened.
     Uninstall(KeyFailure),
-    /// Changes could not be detected, or a [`MachineMonitor`] could not check whether
-    /// to stop. Windows gave this error code.
+    /// Changes could not be detected, or a [`MachineMonitor`] or [`UserMonitor`] could
+    /// not check whether to stop. Windows gave this error code.
     Watch(u32),
     /// The next subkey could not be listed, or the list of a user could not be
     /// checked for changes. Windows gave this error code, or its answer was unusable.

@@ -1,14 +1,15 @@
 //! Tests with made-up users and answers. None of them lists or opens a profile.
 
 use std::cell::Cell;
+use std::hash::RandomState;
 use std::ops::ControlFlow::{Break, Continue};
 
 use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_KEY_DELETED};
 use windows_sys::Win32::System::Registry::REG_SZ;
 
-use super::{open_list, read_user_registrations, visit_entries};
+use super::{CHUNK, hash_entries, open_list, read_user_registrations, visit_entries};
 use crate::sys::fixture::random_name;
-use crate::sys::{Key, READ_VALUES, Stamp};
+use crate::sys::{Key, LIST, READ_VALUES, Stamp};
 use crate::tests::{COMPLETE, data, stopped, values};
 use crate::{KeyFailure, Outcome, Registration, Scope, Sid, Stop, Values, View, utf16};
 
@@ -271,4 +272,168 @@ fn each_level_is_opened_and_named_on_its_own() {
         read_user_registrations(&user(0), |_| unreachable!()),
         stopped(Stop::Profile(gone))
     );
+}
+
+/// Hashes made-up entries. `open` and `stamp` get how often they were called before.
+/// Gives how often the list was opened, too.
+fn hash(
+    random: &RandomState,
+    entries: &[(Vec<u16>, u64)],
+    open: impl Fn(u32) -> Result<(), Stop>,
+    stamp: impl Fn(u32) -> Result<Stamp, u32>,
+    limit: u32,
+) -> (u32, Result<u64, Stop>) {
+    let (is_open, opens, stamps) = (Cell::new(false), Cell::new(0), Cell::new(0));
+    let result = hash_entries(
+        random,
+        || {
+            open(count(&opens))?;
+            assert!(!is_open.replace(true), "opened twice");
+            Ok(Open(&is_open))
+        },
+        |_| stamp(count(&stamps)),
+        |_, index| Ok(entries.get(index as usize).cloned()),
+        || {
+            assert!(!is_open.get(), "open between two parts");
+            if opens.get() < limit {
+                Ok(())
+            } else {
+                Err(Stop::Cancelled)
+            }
+        },
+    );
+    assert!(!is_open.get(), "left open");
+    (opens.get(), result)
+}
+
+fn entries(number: u32) -> Vec<(Vec<u16>, u64)> {
+    (0..number).map(|index| (name(index), 1)).collect()
+}
+
+fn stamp_of(entries: &[(Vec<u16>, u64)]) -> Stamp {
+    let subkeys = u32::try_from(entries.len()).expect("few entries");
+    Stamp { subkeys, ..FIRST }
+}
+
+#[test]
+fn a_fingerprint_covers_every_name_and_time() {
+    let random = RandomState::new();
+    let hash = |entries: &[_], stamp| {
+        let (opens, result) = hash(&random, entries, |_| Ok(()), |_| Ok(stamp), u32::MAX);
+        (opens, result.expect("nothing changed"))
+    };
+    for (number, opens) in [
+        (0, 1),
+        (1, 1),
+        (CHUNK, 1),
+        (CHUNK + 1, 2),
+        (2 * CHUNK, 2),
+        (10_000, 157),
+    ] {
+        let usual = entries(number);
+        let stamp = stamp_of(&usual);
+        let expected = (opens, hash(&usual, stamp).1);
+        assert_eq!(hash(&usual, stamp), expected);
+        assert_ne!(
+            hash(
+                &usual,
+                Stamp {
+                    written: 2,
+                    ..stamp
+                }
+            ),
+            expected
+        );
+        // The same change in any part, with a name of the same length.
+        for index in [0, number / 2, number.saturating_sub(1)] {
+            let Some((name, _)) = usual.get(index as usize) else {
+                continue;
+            };
+            let mut renamed = name.clone();
+            renamed[0] = 0xD800;
+            for entry in [(name.clone(), 2), (renamed, 1)] {
+                let mut other = usual.clone();
+                other[index as usize] = entry;
+                assert_ne!(hash(&other, stamp), expected, "{index} of {number}");
+            }
+        }
+    }
+    // Where a name ends counts as well.
+    let [a, b] = [["ab", "c"], ["a", "bc"]].map(|names| names.map(|name| (utf16(name), 1)));
+    assert_ne!(hash(&a, FIRST), hash(&b, FIRST));
+}
+
+#[test]
+fn a_fingerprint_is_given_only_if_the_list_stayed_the_same() {
+    let random = RandomState::new();
+    let usual = entries(2 * CHUNK + 1);
+    let stamp = stamp_of(&usual);
+    let same = |_| Ok(stamp);
+
+    for failure in [
+        KeyFailure::Missing,
+        KeyFailure::Deleted,
+        KeyFailure::AccessDenied,
+        KeyFailure::Link,
+    ] {
+        for at in 0..3 {
+            let open = |now| {
+                if now == at {
+                    Err(Stop::Profile(failure))
+                } else {
+                    Ok(())
+                }
+            };
+            let stop = match failure {
+                KeyFailure::Missing if at > 0 => Stop::Changed,
+                failure => Stop::Profile(failure),
+            };
+            let expected = (at + 1, Err(stop));
+            assert_eq!(hash(&random, &usual, open, same, u32::MAX), expected);
+        }
+    }
+
+    let code = ERROR_KEY_DELETED;
+    for (answer, stop) in [
+        (
+            Ok(Stamp {
+                written: 2,
+                ..stamp
+            }),
+            Stop::Changed,
+        ),
+        (Err(code), Stop::Enumeration(code)),
+    ] {
+        // Before and after each part. The very first is what the others have to match.
+        for at in 1..6 {
+            let stamp = |now| if now == at { answer } else { Ok(stamp) };
+            let expected = (at / 2 + 1, Err(stop));
+            assert_eq!(hash(&random, &usual, |_| Ok(()), stamp, u32::MAX), expected);
+        }
+    }
+
+    // One less or one more than there should be.
+    for number in [2 * CHUNK, 2 * CHUNK + 2] {
+        let result = hash(&random, &entries(number), |_| Ok(()), same, u32::MAX);
+        assert_eq!(result, (3, Err(Stop::Changed)));
+    }
+
+    for limit in 0..3 {
+        let result = hash(&random, &usual, |_| Ok(()), same, limit);
+        assert_eq!(result, (limit, Err(Stop::Cancelled)));
+    }
+}
+
+/// This key is the same until Windows restarts.
+#[test]
+fn a_listed_entry_has_the_time_of_its_own_key() {
+    let open = |parent: Option<&Key>, name: &[u16]| {
+        Key::open(parent, name, View::Bits64, LIST).expect("open key")
+    };
+    let hardware = open(None, &utf16("HARDWARE"));
+    let list = open(Some(&hardware), &utf16("DESCRIPTION"));
+    let (name, written) = list.subkey(0).expect("list key").expect("has a subkey");
+    let stamp = open(Some(&list), &name).stamp().expect("check key");
+    assert!(written != 0);
+    assert_eq!(written, stamp.written);
 }

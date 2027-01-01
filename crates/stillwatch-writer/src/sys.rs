@@ -63,9 +63,10 @@ impl ServiceStatus {
         self.report(&status(SERVICE_RUNNING))
     }
 
-    /// Call this once, as the last thing the service does. Windows may end the
-    /// process right away. Gives whether Windows accepted it.
-    pub fn report_stopped(&self, result: Result<(), Failure>) -> bool {
+    /// Call this as the last thing the service does. Windows may end the process
+    /// right away. Gives whether Windows accepted it. Nothing can be reported
+    /// afterwards, so this takes `self`.
+    pub fn report_stopped(self, result: Result<(), Failure>) -> bool {
         self.report(&stopped(result))
     }
 
@@ -197,15 +198,20 @@ pub mod testing {
         }
 
         /// Makes a new token from this one, without the given privileges and with
-        /// the given restricting SIDs, which must be complete. The token is only
-        /// for reading. Nothing ever runs with it.
+        /// the given restricting SIDs. Panics if one is not exactly a complete SID.
+        /// The token is only for reading. Nothing ever runs with it.
         pub fn restricted(&self, delete: &[LUID_AND_ATTRIBUTES], sids: &[&[u8]]) -> Self {
-            // Windows needs aligned SIDs.
+            // Windows needs aligned SIDs, and trusts the length inside each one.
             let sids: Vec<Vec<u32>> = sids
                 .iter()
                 .map(|sid| {
-                    let (words, rest) = sid.as_chunks();
-                    assert!(rest.is_empty());
+                    let complete = match **sid {
+                        [1, count @ 0..=15, ..] => sid.len() == 8 + 4 * usize::from(count),
+                        _ => false,
+                    };
+                    assert!(complete, "malformed SID");
+                    // Nothing remains, because a complete SID is whole words.
+                    let (words, _) = sid.as_chunks();
                     words.iter().map(|word| u32::from_ne_bytes(*word)).collect()
                 })
                 .collect();

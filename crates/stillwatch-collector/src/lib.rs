@@ -1,27 +1,30 @@
-//! Reads the software registrations that Windows keeps for the whole machine, and
-//! finds user profiles that could have their own. Nothing uses this yet, and the
-//! `stillwatch-collector` program does not either.
+//! Reads the software registrations that Windows keeps for the whole machine and
+//! for single users, and finds the user profiles to try. Nothing uses this yet, and
+//! the `stillwatch-collector` program does not either.
 //!
 //! [`read_machine_registrations`] reads the direct subkeys of
 //! `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall` in one registry
 //! view. Call it once for each [`View`]. The two can hold different entries with
 //! the same name, so results are never merged or compared here.
 //!
-//! It only reads. It never follows registry links, expands or interprets values,
+//! [`read_user_registrations`] reads the same key of one user, which both views
+//! share. [`discover_profiles`] finds the users to call it for. Both have more
+//! limits of their own. Users are never read automatically.
+//!
+//! This only reads. It never follows registry links, expands or interprets values,
 //! looks at the paths in them or runs anything. Everything it gives is untrusted
 //! and can be private.
-//!
-//! [`discover_profiles`] only finds profiles and has its own limits. Nothing reads
-//! the registrations of single users yet.
 //!
 //! # Limits
 //!
 //! - These are registrations, not installed software. Some programs register
 //!   nothing, and entries can be stale or false.
-//! - Registrations of single users are not read.
+//! - Registrations of users whose profile is not loaded or not accessible are not
+//!   read. That is reported, and never means that there are none.
 //! - There is no snapshot. Every observation is provisional, even after a
-//!   complete pass. Changes that Windows reports during the pass end it, but
-//!   restoring or replacing a key can go unnoticed, and so can any later change.
+//!   complete pass. A pass ends when its checks notice a change, but restoring or
+//!   replacing a key can go unnoticed, and so can any later change. For a user, so
+//!   can changes to the values of an entry.
 //! - An entry that was not seen is therefore never proof that it was removed.
 
 #![deny(unsafe_code)]
@@ -41,12 +44,14 @@ use windows_sys::Win32::Foundation::{
 use sys::{Found, Key};
 
 pub use profiles::{Candidate, Discovery, ListFailure, Sid, Source, discover_profiles};
+pub use users::read_user_registrations;
 
 mod profiles;
 #[allow(unsafe_code)]
 mod sys;
 #[cfg(test)]
 mod tests;
+mod users;
 
 const ANCESTORS: [&str; 4] = ["SOFTWARE", "Microsoft", "Windows", "CurrentVersion"];
 const UNINSTALL: &str = "Uninstall";
@@ -78,9 +83,19 @@ pub enum View {
     Bits32,
 }
 
+/// Where a registration was read. The same name in two scopes is two independent
+/// registrations. Not `Debug`, because it can be private.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Scope {
+    /// One view of the keys for the whole machine.
+    Machine(View),
+    /// The keys of this user, which both views share.
+    User(Sid),
+}
+
 /// What one pass found at one subkey. Not `Debug`, because it can be private.
 pub struct Registration {
-    pub view: View,
+    pub scope: Scope,
     /// The exact UTF-16 name of the subkey, which may not be valid Unicode.
     pub key_name: Vec<u16>,
     /// The system time just before the subkey was read.
@@ -141,11 +156,12 @@ impl KeyFailure {
     }
 }
 
-/// How a pass over one view ended.
+/// How a pass over one view or one user ended.
 #[must_use]
 #[derive(Debug, PartialEq, Eq)]
 pub struct Outcome {
-    /// `Ok` only if Windows reported the end of the list and no change before it.
+    /// `Ok` only if the list was read to its end and the checks noticed no change.
+    /// Registrations can still have gaps.
     pub end: Result<(), Stop>,
     /// Whether any registration given so far has a [`KeyFailure`] or a value that
     /// exists but was not read.
@@ -163,16 +179,20 @@ impl Outcome {
 /// Why a pass ended early. Any registrations already given are only a part.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stop {
-    /// A key above `Uninstall` could not be opened.
+    /// The user's own key in `HKEY_USERS` could not be opened. It is missing if the
+    /// profile is not loaded.
+    Profile(KeyFailure),
+    /// Another key above `Uninstall` could not be opened.
     Ancestor(KeyFailure),
     /// `Uninstall` itself could not be opened.
     Uninstall(KeyFailure),
     /// Changes could not be detected. Windows gave this error code.
     Watch(u32),
-    /// The next subkey could not be listed. Windows gave this error code, or its
-    /// answer was unusable.
+    /// The next subkey could not be listed, or the list of a user could not be
+    /// checked for changes. Windows gave this error code, or its answer was unusable.
     Enumeration(u32),
-    /// Something at or below `Uninstall` changed during the pass.
+    /// Something at or below `Uninstall` changed during the pass. For a user, see
+    /// [`read_user_registrations`] for what is noticed.
     Changed,
     /// The caller asked to stop.
     Cancelled,
@@ -259,7 +279,7 @@ fn visit_all(
                 return require_unchanged();
             };
             let registration = Registration {
-                view,
+                scope: Scope::Machine(view),
                 observed_at: SystemTime::now(),
                 values: read(&key_name),
                 key_name,

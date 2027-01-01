@@ -112,7 +112,7 @@ fn an_error_ends_a_listing_but_keeps_what_it_gave() {
 }
 
 #[test]
-fn listings_are_combined_even_if_they_failed() {
+fn listings_are_combined_even_if_they_failed_or_repeat() {
     let listing = |numbers: &[u32], end| Listing {
         sids: numbers.iter().copied().map(user).collect(),
         end,
@@ -130,14 +130,8 @@ fn listings_are_combined_even_if_they_failed() {
     };
 
     let changed = Err(ListFailure::Changed);
+    let deleted = Err(ListFailure::Windows(ERROR_KEY_DELETED));
     let denied = Err(ListFailure::Open(KeyFailure::AccessDenied));
-    // Repeated names stay one candidate and do not change its source.
-    let found = combine(
-        listing(&[2, 0, 1, 0], changed),
-        listing(&[1, 3, 1, 2, 4, 3], Ok(())),
-        probe,
-    );
-    assert_eq!((found.profile_list, found.users), (changed, Ok(())));
     let sources = [
         Source::ProfileListOnly,
         Source::Both,
@@ -145,11 +139,38 @@ fn listings_are_combined_even_if_they_failed() {
         Source::UsersOnly,
         Source::UsersOnly,
     ];
-    assert_eq!(found.candidates.len(), sources.len());
-    for (number, candidate) in (0..).zip(&found.candidates) {
-        assert!(candidate.sid == user(number), "{number}");
-        assert_eq!(candidate.source, sources[number as usize], "{number}");
-        assert_eq!(candidate.access, answers[number as usize], "{number}");
+    // Each listing has names, how it ended and how that should be reported. Only a
+    // name repeated within one is a change. The candidates are always the same.
+    for ((names, end, profile_list), (user_names, users_end, users)) in [
+        (
+            (&[2, 0, 1][..], Ok(()), Ok(())),
+            (&[1, 3, 2, 4][..], Ok(()), Ok(())),
+        ),
+        (
+            (&[2, 0, 2, 1], Ok(()), changed),
+            (&[1, 3, 2, 4], Ok(()), Ok(())),
+        ),
+        (
+            (&[2, 0, 1], Ok(()), Ok(())),
+            (&[1, 3, 1, 2, 4], Ok(()), changed),
+        ),
+        (
+            (&[2, 0, 1], deleted, deleted),
+            (&[1, 3, 3, 2, 4], Ok(()), changed),
+        ),
+        (
+            (&[2, 0, 2, 1], deleted, deleted),
+            (&[1, 3, 1, 2, 4], deleted, deleted),
+        ),
+    ] {
+        let found = combine(listing(names, end), listing(user_names, users_end), probe);
+        assert_eq!((found.profile_list, found.users), (profile_list, users));
+        assert_eq!(found.candidates.len(), sources.len());
+        for (number, candidate) in (0..).zip(&found.candidates) {
+            assert!(candidate.sid == user(number), "{number}");
+            assert_eq!(candidate.source, sources[number as usize], "{number}");
+            assert_eq!(candidate.access, answers[number as usize], "{number}");
+        }
     }
 
     for (profile_list, users, source) in [

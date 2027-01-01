@@ -1,6 +1,7 @@
 //! Finds which user profiles a later reader could try. See [`discover_profiles`].
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use crate::sys::{self, Key, Stamp};
 use crate::{KeyFailure, View, open_ancestors, utf16};
@@ -46,7 +47,8 @@ pub enum Source {
 pub enum ListFailure {
     /// The key, or one above it, could not be opened.
     Open(KeyFailure),
-    /// The number of subkeys or the time of the last write did not stay the same.
+    /// The key did not stay the same: its number of subkeys or time of last write
+    /// differed, its names did not match that number, or a SID was listed twice.
     Changed,
     /// Windows gave this error code, or its answer was unusable.
     Windows(u32),
@@ -83,9 +85,11 @@ impl Sid {
 /// Lists the user profiles that Windows knows in `ProfileList` or has loaded in
 /// `HKEY_USERS`, then briefly opens the key of each in `HKEY_USERS`.
 ///
-/// It reads only the names of keys, never what a profile contains or where it is.
-/// It loads no profile and keeps no key open. Each call starts again and tries
-/// nothing twice.
+/// It reads the names of keys, and the number of subkeys and time of last write of
+/// both lists. For each key it opens, it also asks for the type and size of the
+/// value that would make it a registry link. It never reads the data of any value,
+/// so not what a profile contains or where it is. It loads no profile and keeps no
+/// key open. Each call starts again and tries nothing twice.
 ///
 /// # Limits
 ///
@@ -93,18 +97,23 @@ impl Sid {
 ///   and entries can be stale.
 /// - Only local, domain and Microsoft Entra users are recognized, by the form of
 ///   their SIDs. Anything else is skipped without notice, such as `.DEFAULT`,
-///   SYSTEM, service accounts and names that end in `_Classes` or `.bak`.
+///   SYSTEM and names that end in `_Classes` or `.bak`.
+/// - The form does not show what an account is for. Service accounts whose SIDs
+///   have the same form are included.
 /// - A matching name does not prove who owns the key. Administrators can load any
 ///   file under such a name.
 /// - Nothing here shows whether someone is signed in. Services and scheduled tasks
 ///   also load profiles.
-/// - There is no snapshot, and the checks for changes can miss some. A profile that
-///   was not listed is therefore never proof that it was removed.
+/// - There is no snapshot, and the checks for changes can miss some. One profile can
+///   replace another without changing the number of subkeys, and the time of last
+///   write of `HKEY_USERS` may not change either. A profile that was not listed is
+///   therefore never proof that it was removed.
 pub fn discover_profiles() -> Discovery {
     combine(list_profile_list(), list(&sys::users()), probe)
 }
 
-/// What one key listed. A SID can appear twice if the key changed meanwhile.
+/// What one key listed. A SID can appear twice if the key changed meanwhile, which
+/// [`combine`] reports.
 struct Listing {
     sids: Vec<Sid>,
     end: Result<(), ListFailure>,
@@ -154,25 +163,31 @@ fn list_names(
     Listing { sids, end }
 }
 
+/// Merges both listings. A SID in both is normal, but one listed twice by the same
+/// key shows that the key changed, even if its stamps are equal.
 fn combine(
-    profile_list: Listing,
-    users: Listing,
+    mut profile_list: Listing,
+    mut users: Listing,
     probe: impl Fn(&Sid) -> Result<(), KeyFailure>,
 ) -> Discovery {
-    let mut sources: BTreeMap<_, _> = profile_list
-        .sids
-        .into_iter()
-        .map(|sid| (sid, Source::ProfileListOnly))
-        .collect();
+    // `and` keeps an earlier failure.
+    let changed = Err(ListFailure::Changed);
+    let mut sources = BTreeMap::new();
+    for sid in profile_list.sids {
+        if sources.insert(sid, Source::ProfileListOnly).is_some() {
+            profile_list.end = profile_list.end.and(changed);
+        }
+    }
     for sid in users.sids {
-        sources
-            .entry(sid)
-            .and_modify(|source| {
-                if *source == Source::ProfileListOnly {
-                    *source = Source::Both;
-                }
-            })
-            .or_insert(Source::UsersOnly);
+        match sources.entry(sid) {
+            Entry::Vacant(entry) => {
+                entry.insert(Source::UsersOnly);
+            }
+            Entry::Occupied(mut entry) if *entry.get() == Source::ProfileListOnly => {
+                entry.insert(Source::Both);
+            }
+            Entry::Occupied(_) => users.end = users.end.and(changed),
+        }
     }
     let candidates = sources
         .into_iter()

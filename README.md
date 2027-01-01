@@ -175,22 +175,25 @@ names in two places:
 
 For each SID it reports which of the two had it and whether the key of that user
 could be opened. It also reports separately whether each list could be read to the
-end without a noticed change. It reads nothing inside a profile, loads none and
-keeps no key open. Call it again for a newer answer.
+end without a noticed change. It checks the keys it opens for registry links but
+never reads the data of any value. It loads no profile and keeps no key open. Call
+it again for a newer answer.
 
 These are only hints about what to try:
 
 - This is not a list of all accounts. Accounts without a profile are missing, and
   entries can be stale.
 - It skips names that do not have the exact form of a local, domain or Microsoft
-  Entra user's SID, such as SYSTEM, service accounts and `.bak` entries.
+  Entra user's SID, such as SYSTEM and `.bak` entries. Service accounts whose SIDs
+  have that form are included.
 - A loaded profile does not mean that someone is signed in, and a matching name
   does not prove whose it is.
 - Access can change at once and depends on the account running the program. A
   reader must always try. A user whose key is missing or refused can still have
   software.
-- It is not a snapshot, and changes can go unnoticed. A profile that was not
-  listed is never proof that it was removed.
+- It is not a snapshot, and changes can go unnoticed, such as one loaded profile
+  replacing another. A profile that was not listed is never proof that it was
+  removed.
 
 ## Build and test
 
@@ -211,10 +214,10 @@ processor types are not tested.
 ### Testing the registration reader
 
 Normal test runs use made-up answers and read a few keys that every Windows
-system has. They never read the real registrations or list profiles. One ignored test needs an
-elevated terminal. It creates a key in each view of `HKLM\SOFTWARE`, named `sw5b-`
-plus 16 random hex digits, and removes both again. If the test is killed, remove
-them by hand or restart Windows, which discards them.
+system has. They never read the real registrations or list profiles. One ignored
+test needs an elevated terminal. It creates a key in each view of `HKLM\SOFTWARE`,
+named `sw5b-` plus 16 random hex digits, and removes both again. If the test is
+killed, remove them by hand or restart Windows, which discards them.
 
 ```powershell
 cargo test --locked -p stillwatch-collector real_keys -- --ignored

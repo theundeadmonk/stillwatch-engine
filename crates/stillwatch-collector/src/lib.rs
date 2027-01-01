@@ -1,0 +1,293 @@
+//! Reads the software registrations that Windows keeps for the whole machine.
+//! Nothing uses this yet, and the `stillwatch-collector` program does not either.
+//!
+//! [`read_machine_registrations`] reads the direct subkeys of
+//! `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall` in one registry
+//! view. Call it once for each [`View`]. The two can hold different entries with
+//! the same name, so results are never merged or compared here.
+//!
+//! It only reads. It never follows registry links, expands or interprets values,
+//! looks at the paths in them or runs anything. Everything it gives is untrusted
+//! and can be private.
+//!
+//! # Limits
+//!
+//! - These are registrations, not installed software. Some programs register
+//!   nothing, and entries can be stale or false.
+//! - Registrations of single users are not read.
+//! - There is no snapshot. Every observation is provisional, even after a
+//!   complete pass. Changes that Windows reports during the pass end it, but
+//!   restoring or replacing a key can go unnoticed, and so can any later change.
+//! - An entry that was not seen is therefore never proof that it was removed.
+
+#![deny(unsafe_code)]
+#![warn(clippy::undocumented_unsafe_blocks)]
+
+#[cfg(not(all(windows, target_pointer_width = "64")))]
+compile_error!("stillwatch-collector supports only 64-bit Windows");
+
+use std::ops::ControlFlow;
+use std::time::SystemTime;
+
+use windows_sys::Win32::Foundation::{
+    ERROR_ACCESS_DENIED, ERROR_ARITHMETIC_OVERFLOW, ERROR_FILE_NOT_FOUND, ERROR_KEY_DELETED,
+    ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND,
+};
+
+use sys::{Found, Key};
+
+#[allow(unsafe_code)]
+mod sys;
+#[cfg(test)]
+mod tests;
+
+const ANCESTORS: [&str; 4] = ["SOFTWARE", "Microsoft", "Windows", "CurrentVersion"];
+const UNINSTALL: &str = "Uninstall";
+
+/// The values that are read from each entry. [`Values`] has the same order.
+pub const VALUE_NAMES: [&str; 9] = [
+    "DisplayName",
+    "Publisher",
+    "DisplayVersion",
+    "InstallLocation",
+    "Version",
+    "VersionMajor",
+    "VersionMinor",
+    "WindowsInstaller",
+    "SystemComponent",
+];
+
+/// What was found for each of [`VALUE_NAMES`], in that order.
+pub type Values = [Value; VALUE_NAMES.len()];
+
+/// The most data read from one value, which is the limit of the standard
+/// registry format. Newer formats allow more.
+const MAX_VALUE_SIZE: u32 = 1024 * 1024;
+
+/// One of the two registry views of 64-bit Windows.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum View {
+    Bits64,
+    Bits32,
+}
+
+/// What one pass found at one subkey. Not `Debug`, because it can be private.
+pub struct Registration {
+    pub view: View,
+    /// The exact UTF-16 name of the subkey, which may not be valid Unicode.
+    pub key_name: Vec<u16>,
+    /// The system time just before the subkey was read.
+    pub observed_at: SystemTime,
+    pub values: Result<Values, KeyFailure>,
+}
+
+impl Registration {
+    fn has_gaps(&self) -> bool {
+        self.values.as_ref().map_or(true, |values| {
+            values
+                .iter()
+                .any(|value| !matches!(value, Value::Absent | Value::Data { .. }))
+        })
+    }
+}
+
+/// What was found for one value. Not `Debug`, because it can be private.
+#[derive(PartialEq, Eq)]
+pub enum Value {
+    /// The value does not exist, which is normal.
+    Absent,
+    /// The exact type and bytes. They may not fit each other or the value's
+    /// purpose, and text may have no terminator.
+    Data { kind: u32, bytes: Vec<u8> },
+    /// More than 1 MiB, so the data was not read.
+    Oversized { kind: u32, size: u32 },
+    /// The value changed or vanished while it was being read.
+    Changed,
+    /// Windows gave this error code.
+    Failed(u32),
+}
+
+/// Why a key was not read.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KeyFailure {
+    /// It does not exist, or vanished.
+    Missing,
+    AccessDenied,
+    /// It is a registry link, which is never followed.
+    Link,
+    /// Windows functions cannot open exactly this name, so it was not tried.
+    InvalidName,
+    /// Windows gave this error code.
+    Windows(u32),
+}
+
+impl KeyFailure {
+    fn from_code(code: u32) -> Self {
+        match code {
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_KEY_DELETED => Self::Missing,
+            ERROR_ACCESS_DENIED => Self::AccessDenied,
+            code => Self::Windows(code),
+        }
+    }
+}
+
+/// How a pass over one view ended.
+#[must_use]
+#[derive(Debug, PartialEq, Eq)]
+pub struct Outcome {
+    /// `Ok` only if Windows reported the end of the list and no change before it.
+    pub end: Result<(), Stop>,
+    /// Whether any registration given so far has a [`KeyFailure`] or a value that
+    /// exists but was not read.
+    pub has_gaps: bool,
+}
+
+impl Outcome {
+    /// Whether everything was listed and read. See the [limits](crate#limits) for
+    /// what this does not prove.
+    pub fn is_complete(&self) -> bool {
+        self.end.is_ok() && !self.has_gaps
+    }
+}
+
+/// Why a pass ended early. Any registrations already given are only a part.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// A key above `Uninstall` could not be opened.
+    Ancestor(KeyFailure),
+    /// `Uninstall` itself could not be opened.
+    Uninstall(KeyFailure),
+    /// Changes could not be detected. Windows gave this error code.
+    Watch(u32),
+    /// The next subkey could not be listed. Windows gave this error code, or its
+    /// answer was unusable.
+    Enumeration(u32),
+    /// Something at or below `Uninstall` changed during the pass.
+    Changed,
+    /// The caller asked to stop.
+    Cancelled,
+}
+
+/// Reads every machine-wide registration in one view and gives each to `visit`
+/// as soon as it is read, until `visit` breaks.
+///
+/// This blocks the calling thread, tries nothing twice and keeps only one
+/// registration at a time, with at most 1 MiB for each value. There is no limit
+/// on their number, so memory for what `visit` keeps is up to the caller.
+pub fn read_machine_registrations(
+    view: View,
+    visit: impl FnMut(Registration) -> ControlFlow<()>,
+) -> Outcome {
+    read_subkeys(&ANCESTORS, UNINSTALL, view, visit)
+}
+
+/// Does the same for any key, so that tests never need the real one.
+fn read_subkeys(
+    ancestors: &[&str],
+    leaf: &str,
+    view: View,
+    visit: impl FnMut(Registration) -> ControlFlow<()>,
+) -> Outcome {
+    let parent = match open_watched(ancestors, leaf, view) {
+        Ok(parent) => parent,
+        Err(stop) => {
+            return Outcome {
+                end: Err(stop),
+                has_gaps: false,
+            };
+        }
+    };
+    visit_all(
+        view,
+        || parent.has_changed(),
+        |index| parent.key.subkey_name(index),
+        |name| read_values(&parent.key, name, view),
+        visit,
+    )
+}
+
+/// Opens one key at a time, so that a link is noticed at every level.
+fn open_watched(ancestors: &[&str], leaf: &str, view: View) -> Result<sys::Watched, Stop> {
+    let mut parent = None;
+    for name in ancestors {
+        let key = Key::open(parent.as_ref(), &utf16(name), view, sys::READ_VALUES);
+        parent = Some(key.map_err(Stop::Ancestor)?);
+    }
+    Key::open(parent.as_ref(), &utf16(leaf), view, sys::LIST_AND_WATCH)
+        .map_err(Stop::Uninstall)?
+        .watch()
+        .map_err(Stop::Watch)
+}
+
+/// Visits every subkey until the end or the first reason to stop. The closures
+/// stand for the watched key and give Windows error codes.
+fn visit_all(
+    view: View,
+    has_changed: impl Fn() -> Result<bool, u32>,
+    name_at: impl Fn(u32) -> Result<Option<Vec<u16>>, u32>,
+    read: impl Fn(&[u16]) -> Result<Values, KeyFailure>,
+    mut visit: impl FnMut(Registration) -> ControlFlow<()>,
+) -> Outcome {
+    let require_unchanged = || match has_changed() {
+        Ok(false) => Ok(()),
+        Ok(true) => Err(Stop::Changed),
+        Err(code) => Err(Stop::Watch(code)),
+    };
+    let mut has_gaps = false;
+    let mut visit_each = || {
+        for index in 0..=u32::MAX {
+            // A change can move other subkeys to this index. This also notices
+            // changes made during the previous visit.
+            require_unchanged()?;
+            let Some(key_name) = name_at(index).map_err(Stop::Enumeration)? else {
+                return require_unchanged();
+            };
+            let registration = Registration {
+                view,
+                observed_at: SystemTime::now(),
+                values: read(&key_name),
+                key_name,
+            };
+            has_gaps |= registration.has_gaps();
+            if visit(registration).is_break() {
+                return Err(Stop::Cancelled);
+            }
+        }
+        Err(Stop::Enumeration(ERROR_ARITHMETIC_OVERFLOW))
+    };
+    let end = visit_each();
+    Outcome { end, has_gaps }
+}
+
+fn read_values(parent: &Key, name: &[u16], view: View) -> Result<Values, KeyFailure> {
+    let key = Key::open(Some(parent), name, view, sys::READ_VALUES)?;
+    Ok(VALUE_NAMES.map(|name| read_value(|data| key.query(name, data))))
+}
+
+/// Asks for the size, then reads exactly that much. `query` is [`Key::query`] for
+/// one value.
+fn read_value(mut query: impl FnMut(&mut [u8]) -> Result<Found, u32>) -> Value {
+    let found = match query(&mut []) {
+        Ok(found) => found,
+        Err(ERROR_FILE_NOT_FOUND) => return Value::Absent,
+        Err(code) => return Value::Failed(code),
+    };
+    let Found { kind, size } = found;
+    if size > MAX_VALUE_SIZE {
+        return Value::Oversized { kind, size };
+    }
+    let mut bytes = vec![0; size as usize];
+    // Without data, the first answer was already everything.
+    if !bytes.is_empty() {
+        match query(&mut bytes) {
+            Ok(again) if again == found => {}
+            Ok(_) | Err(ERROR_MORE_DATA | ERROR_FILE_NOT_FOUND) => return Value::Changed,
+            Err(code) => return Value::Failed(code),
+        }
+    }
+    Value::Data { kind, bytes }
+}
+
+fn utf16(text: &str) -> Vec<u16> {
+    text.encode_utf16().collect()
+}

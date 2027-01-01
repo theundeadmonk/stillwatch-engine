@@ -1,0 +1,205 @@
+//! Thin wrappers around the Windows calls. All unsafe code is here and, for
+//! tests, in `fixture`.
+
+use std::io;
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+use std::ptr::{null, null_mut};
+
+use windows_sys::Win32::Foundation::{
+    ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_NO_MORE_ITEMS, ERROR_SUCCESS, WAIT_OBJECT_0,
+    WAIT_TIMEOUT,
+};
+use windows_sys::Win32::System::Registry::{
+    HKEY, HKEY_LOCAL_MACHINE, KEY_ENUMERATE_SUB_KEYS, KEY_NOTIFY, KEY_QUERY_VALUE, KEY_WOW64_32KEY,
+    KEY_WOW64_64KEY, REG_LINK, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
+    REG_NOTIFY_CHANGE_SECURITY, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RegCloseKey, RegEnumKeyExW,
+    RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryValueExW,
+};
+use windows_sys::Win32::System::Threading::{CreateEventW, WaitForSingleObject};
+
+use crate::{KeyFailure, View, utf16};
+
+#[cfg(test)]
+pub mod fixture;
+
+pub const READ_VALUES: REG_SAM_FLAGS = KEY_QUERY_VALUE;
+pub const LIST_AND_WATCH: REG_SAM_FLAGS = KEY_QUERY_VALUE | KEY_ENUMERATE_SUB_KEYS | KEY_NOTIFY;
+
+/// Windows keeps the target of a registry link in this value.
+const LINK_VALUE_NAME: &str = "SymbolicLinkValue";
+
+/// The longest name of a key has 255 units. Windows adds a NUL.
+const NAME_BUFFER: usize = 256;
+
+/// An open registry key that is not a link, closed on drop.
+pub struct Key(HKEY);
+
+/// The type and size in bytes of an existing value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Found {
+    pub kind: u32,
+    pub size: u32,
+}
+
+impl Key {
+    /// Opens a direct subkey of `parent`, or of `HKEY_LOCAL_MACHINE` without one.
+    /// Every key on the way to another must be opened in the same view.
+    pub fn open(
+        parent: Option<&Self>,
+        name: &[u16],
+        view: View,
+        access: REG_SAM_FLAGS,
+    ) -> Result<Self, KeyFailure> {
+        // An empty name means the parent, a NUL would end the name early, and a
+        // backslash would make it a path.
+        if name.is_empty() || name.contains(&0) || name.contains(&u16::from(b'\\')) {
+            return Err(KeyFailure::InvalidName);
+        }
+        let name = terminated(name);
+        let mut key = null_mut();
+        // SAFETY: the parent is open or predefined, `name` is NUL-terminated and
+        // outlives the call, and `key` is writable.
+        let code = unsafe {
+            RegOpenKeyExW(
+                parent.map_or(HKEY_LOCAL_MACHINE, |parent| parent.0),
+                name.as_ptr(),
+                REG_OPTION_OPEN_LINK,
+                access | view_flag(view),
+                &mut key,
+            )
+        };
+        if code != ERROR_SUCCESS {
+            return Err(KeyFailure::from_code(code));
+        }
+        let key = Self(key);
+        // If this cannot be checked, the key is not used.
+        match key.query(LINK_VALUE_NAME, &mut []) {
+            Ok(found) if found.kind == REG_LINK => Err(KeyFailure::Link),
+            Ok(_) | Err(ERROR_FILE_NOT_FOUND) => Ok(key),
+            Err(code) => Err(KeyFailure::from_code(code)),
+        }
+    }
+
+    /// Looks up a value and fills `data` with its bytes. If `data` is empty, this
+    /// only gives the type and size. After an error, `data` is meaningless.
+    pub fn query(&self, name: &str, data: &mut [u8]) -> Result<Found, u32> {
+        let name = terminated(&utf16(name));
+        let mut size = u32::try_from(data.len()).map_err(|_| ERROR_INVALID_DATA)?;
+        let buffer = if data.is_empty() {
+            null_mut()
+        } else {
+            data.as_mut_ptr()
+        };
+        let mut kind = 0;
+        // SAFETY: the key is open, `name` is NUL-terminated and outlives the call,
+        // `kind` and `size` are writable, and `buffer` is null or has `size`
+        // writable bytes.
+        let code = unsafe {
+            RegQueryValueExW(self.0, name.as_ptr(), null(), &mut kind, buffer, &mut size)
+        };
+        match code {
+            ERROR_SUCCESS => Ok(Found { kind, size }),
+            code => Err(code),
+        }
+    }
+
+    /// Gives the exact name of the subkey at `index`, or `None` after the last.
+    pub fn subkey_name(&self, index: u32) -> Result<Option<Vec<u16>>, u32> {
+        let mut buffer = [0; NAME_BUFFER];
+        let mut length = NAME_BUFFER as u32;
+        // SAFETY: the key is open, `buffer` has `length` writable units, `length`
+        // is writable, and the null arguments are optional.
+        let code = unsafe {
+            RegEnumKeyExW(
+                self.0,
+                index,
+                buffer.as_mut_ptr(),
+                &mut length,
+                null(),
+                null_mut(),
+                null_mut(),
+                null_mut(),
+            )
+        };
+        match code {
+            ERROR_SUCCESS => counted_name(&buffer, length)
+                .map(Some)
+                .ok_or(ERROR_INVALID_DATA),
+            ERROR_NO_MORE_ITEMS => Ok(None),
+            code => Err(code),
+        }
+    }
+
+    /// Starts noticing changes to this key and everything below it. Windows ties
+    /// this to the calling thread, and `Watched` cannot leave it.
+    pub fn watch(self) -> Result<Watched, u32> {
+        // SAFETY: both pointers are optional. The event starts unsignaled and
+        // stays signaled once set.
+        let event = unsafe { CreateEventW(null(), 1, 0, null()) };
+        if event.is_null() {
+            return Err(last_error());
+        }
+        // SAFETY: the call succeeded, so this is a new open handle that nothing
+        // else owns and that `CloseHandle` closes.
+        let event = unsafe { OwnedHandle::from_raw_handle(event) };
+        let changes =
+            REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_SECURITY;
+        // SAFETY: the key and the event are open. `Watched` closes the key, which
+        // ends the notification, before the event.
+        let code = unsafe { RegNotifyChangeKeyValue(self.0, 1, changes, event.as_raw_handle(), 1) };
+        match code {
+            ERROR_SUCCESS => Ok(Watched { key: self, event }),
+            code => Err(code),
+        }
+    }
+}
+
+impl Drop for Key {
+    fn drop(&mut self) {
+        // SAFETY: `self` owns this open key and closes it once. Predefined keys
+        // are never stored.
+        unsafe { RegCloseKey(self.0) };
+    }
+}
+
+/// A key whose first change since [`Key::watch`] sets an event.
+pub struct Watched {
+    // Fields are dropped in this order.
+    pub key: Key,
+    event: OwnedHandle,
+}
+
+impl Watched {
+    /// Never waits.
+    pub fn has_changed(&self) -> Result<bool, u32> {
+        // SAFETY: the event is open.
+        match unsafe { WaitForSingleObject(self.event.as_raw_handle(), 0) } {
+            WAIT_OBJECT_0 => Ok(true),
+            WAIT_TIMEOUT => Ok(false),
+            _ => Err(last_error()),
+        }
+    }
+}
+
+/// Trusts the length only if the NUL that Windows adds is where it should be.
+pub fn counted_name(buffer: &[u16; NAME_BUFFER], length: u32) -> Option<Vec<u16>> {
+    let length = length as usize;
+    (buffer.get(length) == Some(&0)).then(|| buffer[..length].to_vec())
+}
+
+fn view_flag(view: View) -> REG_SAM_FLAGS {
+    match view {
+        View::Bits64 => KEY_WOW64_64KEY,
+        View::Bits32 => KEY_WOW64_32KEY,
+    }
+}
+
+fn terminated(text: &[u16]) -> Vec<u16> {
+    [text, &[0]].concat()
+}
+
+fn last_error() -> u32 {
+    io::Error::last_os_error()
+        .raw_os_error()
+        .map_or(ERROR_INVALID_DATA, i32::cast_unsigned)
+}

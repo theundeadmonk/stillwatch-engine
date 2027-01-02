@@ -364,7 +364,7 @@ fn a_journal_that_fails_its_last_check_is_unconfirmed() {
         true => Ok(()),
         false => Err(DirectoryError::FileNotProtected),
     };
-    let path = fixture.0.to_str().expect("UTF-8 path");
+    let path = fixture.path();
     let result = save(path, |_| Ok(()), check_journal, FIRST_FAILURE);
     let unconfirmed = Err(SaveError::Unconfirmed(Error::UnprotectedFile));
     assert_eq!(result, unconfirmed);

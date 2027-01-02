@@ -324,12 +324,16 @@ fn a_database_of_another_length_is_refused_unchanged() {
 
     // Nothing writes the new part, so this is quick.
     let length = MAX_DATABASE_LEN + PAGE as u64;
-    write(&fixture, &resized(whole, (length / 4096) as u32), b"");
-    let database = fs::OpenOptions::new()
+    write(
+        &fixture,
+        &resized(whole, (length / PAGE as u64) as u32),
+        b"",
+    );
+    fs::OpenOptions::new()
         .write(true)
         .open(fixture.database())
-        .and_then(|file| file.set_len(length).map(|()| file));
-    drop(database.expect("extend database"));
+        .and_then(|file| file.set_len(length))
+        .expect("extend database");
     assert_eq!(fixture.recover(), Err(Error::Unsupported));
 }
 

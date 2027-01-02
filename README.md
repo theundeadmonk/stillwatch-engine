@@ -8,9 +8,9 @@ The current version contains two programs:
 - `stillwatch-collector` can only report its version. Any other use prints a
   short notice and exits with code 2.
 - `stillwatch-writer` is a Windows service that checks its own restrictions and
-  the empty database, then stops. It saves nothing. **Nothing installs it yet**,
-  and started in any other way it only prints a short notice and exits with
-  code 2. See [The writer service](#the-writer-service).
+  the inventory database, then stops. It saves nothing. **Nothing installs it
+  yet**, and started in any other way it only prints a short notice and exits
+  with code 2. See [The writer service](#the-writer-service).
 
 An internal library can read the software registrations of the whole machine and
 of single users, find the user profiles to try and read the products that Windows
@@ -28,9 +28,12 @@ code. It never adopts or repairs an existing entry, so any user who can add
 folders to the drive root can block setup by taking the name first. Other users
 may see the directory's name when listing the drive root.
 
-`stillwatch-storage` can create an empty, versioned SQLite database in that
-directory or verify an existing one. Neither operation takes a path. There are
-no inventory tables.
+`stillwatch-storage` can create a versioned SQLite database in that directory or
+verify an existing one. Neither operation takes a path. A new database has empty
+tables for the current registrations from the registry and Windows Installer,
+described in [`schema.rs`](crates/stillwatch-storage/src/schema.rs). **Nothing
+fills them yet.** Verification checks that exactly these tables exist, not what
+they contain.
 
 Setup is only for a known first installation. It creates the directory and the
 database, then writes their Windows file identities to a protected registry key,
@@ -53,6 +56,9 @@ attention:
   or give the files new identities. Verification then refuses them.
 - **Directories and keys from earlier builds** lack the service account's
   permissions described below. They are refused and never upgraded.
+- **Databases of another version**, such as version 1, which had no tables, are
+  refused and left unchanged. This build only uses version 2, and setup does not
+  replace an existing database.
 
 Only one call can use the directory at a time, and none of them wait. A second
 setup is refused. Verification during another call reports that the database is

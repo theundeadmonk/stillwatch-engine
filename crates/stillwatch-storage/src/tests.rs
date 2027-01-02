@@ -47,16 +47,16 @@ pub fn before_commit(connection: &Connection) {
 
 /// A new directory under the system temporary directory, removed on drop.
 /// Avoiding Cargo's paths lets the test executable run on another host.
-struct Fixture(PathBuf);
+pub struct Fixture(pub PathBuf);
 
 impl Fixture {
-    fn new(name: &str) -> Self {
+    pub fn new(name: &str) -> Self {
         let path = env::temp_dir().join(format!("stillwatch-storage-{}-{name}", process::id()));
         fs::create_dir(&path).expect("create fixture");
         Self(path)
     }
 
-    fn database(&self) -> PathBuf {
+    pub fn database(&self) -> PathBuf {
         self.0.join(FILE_NAME)
     }
 
@@ -64,11 +64,17 @@ impl Fixture {
         self.0.to_str().expect("UTF-8 fixture path")
     }
 
-    fn create(&self) -> Result<(), Error> {
+    pub fn create(&self) -> Result<(), Error> {
         super::create(self.path(), |_| Ok(())).map(drop)
     }
 
-    fn verify(&self) -> Result<(), Error> {
+    /// Opens the database for writing in the same way as creation does.
+    pub fn open(&self) -> Connection {
+        let path = super::database_path(self.path());
+        super::open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).expect("open database")
+    }
+
+    pub fn verify(&self) -> Result<(), Error> {
         super::verify(self.path(), |_| Ok(()))
     }
 }
@@ -80,7 +86,7 @@ impl Drop for Fixture {
 }
 
 /// Every file in the directory with its contents.
-fn snapshot(directory: &Path) -> Files {
+pub fn snapshot(directory: &Path) -> Files {
     fs::read_dir(directory)
         .expect("list fixture")
         .map(|entry| {
@@ -91,8 +97,17 @@ fn snapshot(directory: &Path) -> Files {
         .collect()
 }
 
+/// The bytes of a database that `fill` makes from nothing.
+fn new_database(name: &str, fill: impl FnOnce(&Connection) -> rusqlite::Result<()>) -> Vec<u8> {
+    let fixture = Fixture::new(name);
+    let connection = Connection::open(fixture.database()).expect("create database");
+    fill(&connection).expect("fill database");
+    connection.close().expect("close database");
+    fs::read(fixture.database()).expect("read database")
+}
+
 /// The bytes of a valid database after running `sql` on it.
-fn altered_database(name: &str, sql: &str) -> Vec<u8> {
+pub fn altered_database(name: &str, sql: &str) -> Vec<u8> {
     let fixture = Fixture::new(name);
     fixture.create().expect("create database");
     let connection = Connection::open(fixture.database()).expect("open database");
@@ -115,7 +130,8 @@ fn creates_once_and_verifies() {
     assert_eq!(created.keys().collect::<Vec<_>>(), [FILE_NAME]);
     let bytes = &created[&OsString::from(FILE_NAME)];
     assert_eq!(bytes[18..20], [1, 1], "rollback journal format");
-    assert_eq!(bytes[60..64], 1_u32.to_be_bytes(), "user_version");
+    assert_eq!(bytes[56..60], 1_u32.to_be_bytes(), "UTF-8");
+    assert_eq!(bytes[60..64], 2_u32.to_be_bytes(), "user_version");
     assert_eq!(bytes[68..72], *b"SWEN", "application_id");
 
     assert_eq!(fixture.verify(), Ok(()));
@@ -206,10 +222,24 @@ fn refused_files_are_unchanged() {
     let wal = altered_database("wal", "PRAGMA journal_mode = wal");
     assert_eq!(wal[18..20], [2, 2], "WAL format");
     let foreign = altered_database("foreign", "PRAGMA application_id = 1");
-    let newer = altered_database("newer", "PRAGMA user_version = 2");
-    let schema = altered_database("schema", "CREATE TABLE extra (value)");
+    let newer = altered_database("newer", "PRAGMA user_version = 3");
+    let older = altered_database("older", "PRAGMA user_version = 1");
+    // Version 1 had no tables, so SQLite never set the text encoding.
+    let version_1 = new_database("version-1", |connection| {
+        connection.execute_batch("PRAGMA application_id = 0x5357454E; PRAGMA user_version = 1")
+    });
+    assert_eq!(version_1[56..60], [0; 4], "no text encoding");
+    assert_eq!(version_1[60..64], 1_u32.to_be_bytes(), "version 1");
+    let utf_16 = new_database("utf-16", |connection| {
+        connection.execute_batch(
+            "PRAGMA encoding = 'UTF-16le';
+             PRAGMA application_id = 0x5357454E; PRAGMA user_version = 2",
+        )?;
+        super::schema::create(connection)
+    });
+    assert_eq!(utf_16[56..60], 2_u32.to_be_bytes(), "UTF-16");
 
-    let cases: [(&str, &[u8], Error); 9] = [
+    let cases: [(&str, &[u8], Error); 11] = [
         ("blank", b"", Error::Uninitialized),
         ("arbitrary", &[b'x'; 4096], Error::Malformed),
         ("short header", &valid[..99], Error::Malformed),
@@ -218,7 +248,9 @@ fn refused_files_are_unchanged() {
         ("wal", &wal, Error::Unsupported),
         ("foreign", &foreign, Error::Unsupported),
         ("newer", &newer, Error::Unsupported),
-        ("extra schema", &schema, Error::Malformed),
+        ("older", &older, Error::Unsupported),
+        ("version 1", &version_1, Error::Unsupported),
+        ("utf-16", &utf_16, Error::Unsupported),
     ];
 
     let fixture = Fixture::new("refused");

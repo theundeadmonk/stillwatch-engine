@@ -1,5 +1,5 @@
 //! A Windows service that checks its own token, then verifies the existing
-//! empty inventory database, reports the result and stops.
+//! inventory database, reports the result and stops.
 //!
 //! It runs once per start. It saves nothing, takes no input and accepts no
 //! controls. Nothing here installs or registers it.

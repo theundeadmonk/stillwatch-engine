@@ -1,4 +1,7 @@
-//! Creates or verifies the empty version 1 inventory database.
+//! Creates or verifies the version 2 inventory database.
+//!
+//! A new database has empty tables for the current software registrations,
+//! described in `src/schema.rs`. Nothing here reads or saves any.
 //!
 //! The database lives in the protected directory from `stillwatch-directory`.
 //! [`create_new`] creates both and records their identities in the registry.
@@ -50,10 +53,11 @@
 //! # Limits
 //!
 //! - Success means the file is the recorded one, with the expected markers and
-//!   no schema objects. It does not authenticate the file or prove its
-//!   integrity. It cannot reveal edits made in place, an older version restored
-//!   over the same file, or earlier or offline tampering. It says nothing about
-//!   what the service account does later.
+//!   exactly the expected tables. Their rows are not checked. It does not
+//!   authenticate the file or prove its integrity. It cannot reveal edits made in
+//!   place, an older copy restored over the same file, or earlier or offline
+//!   tampering. It says nothing about what the service account does later.
+//! - Any other version is refused and left as it is, whether older or newer.
 //! - Holding the directory and file open blocks ordinary renames and deletion.
 //!   It does not block POSIX-style renames, handles that were already open,
 //!   hard links or other changes made by administrators or SYSTEM.
@@ -69,6 +73,7 @@
 
 #![forbid(unsafe_code)]
 
+mod schema;
 #[cfg(test)]
 mod tests;
 
@@ -82,13 +87,17 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
 use stillwatch_directory::{RecordedDirectory, Setup, begin_setup, open_recorded};
 
+use schema::Object;
+
 const FILE_NAME: &str = "inventory.sqlite3";
 const SIDECAR_SUFFIXES: [&str; 3] = ["-journal", "-wal", "-shm"];
 const BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// "SWEN" in ASCII.
 const APPLICATION_ID: i32 = 0x5357_454E;
-const USER_VERSION: i32 = 1;
+const USER_VERSION: i32 = 2;
+/// The value in the header that means UTF-8. It is 0 until there is a table.
+const TEXT_ENCODING_UTF8: [u8; 4] = 1_u32.to_be_bytes();
 
 const HEADER_LEN: usize = 100;
 const HEADER_MAGIC: &[u8] = b"SQLite format 3\0";
@@ -125,10 +134,11 @@ pub enum Error {
     UnprotectedFile,
     /// The file is protected but is not the one that was recorded.
     ReplacedFile,
-    /// Another application's database, or a version or journal format this
-    /// build does not support.
+    /// Another application's database, or a version, journal format or text
+    /// encoding this build does not support.
     Unsupported,
-    /// Not a SQLite database, damaged, or holding unexpected schema objects.
+    /// Not a SQLite database, damaged, or with missing, changed or unexpected
+    /// schema objects.
     Malformed,
     /// Another call is using the directory, or another program is using the
     /// directory or the database in a conflicting way.
@@ -161,8 +171,9 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
-/// Creates the protected directory with an empty version 1 database, then
-/// records the identity of both. Refuses to touch anything that exists.
+/// Creates the protected directory with a version 2 database whose tables are
+/// empty, then records the identity of both. Refuses to touch anything that
+/// exists.
 ///
 /// The caller must meet the [caller obligations](crate#caller-obligations).
 /// After an error, whatever was created stays in place. If the error is
@@ -175,8 +186,8 @@ pub fn create_new() -> Result<(), Error> {
 }
 
 /// Checks that the recorded directory and database are the original ones, still
-/// protected, and that the database is an empty version 1 database, without
-/// changing anything.
+/// protected, and that the database has exactly the tables of version 2, without
+/// changing anything. What the tables contain is not checked.
 ///
 /// The caller must meet the [caller obligations](crate#caller-obligations). In
 /// particular, this is only for setup before the service is registered, and
@@ -238,7 +249,9 @@ fn verify(
     let result = connection
         .transaction()
         .map_err(sqlite_error)
-        .and_then(|transaction| check_contents(&transaction, APPLICATION_ID, USER_VERSION));
+        .and_then(|transaction| {
+            check_contents(&transaction, APPLICATION_ID, USER_VERSION, schema::OBJECTS)
+        });
     result.and(close(connection))
 }
 
@@ -301,6 +314,10 @@ fn check_header(mut file: &File) -> Result<(), Error> {
     if !length.is_multiple_of(page_size) {
         return Err(Error::Malformed);
     }
+    // The tables rely on UTF-8 to check the length of identifiers in bytes.
+    if header[56..60] != TEXT_ENCODING_UTF8 {
+        return Err(Error::Unsupported);
+    }
     Ok(())
 }
 
@@ -313,6 +330,10 @@ fn open(path: &str, access: OpenFlags) -> Result<Connection, Error> {
         .map_err(sqlite_error)?;
     connection
         .set_db_config(DbConfig::SQLITE_DBCONFIG_TRUSTED_SCHEMA, false)
+        .map_err(sqlite_error)?;
+    // This is set for each connection, and its default depends on the build.
+    connection
+        .set_db_config(DbConfig::SQLITE_DBCONFIG_ENABLE_FKEY, true)
         .map_err(sqlite_error)?;
     // Temporary files would go to a directory that others may be able to read.
     // SQLite ignores this setting in some builds, so a test checks ours.
@@ -341,14 +362,15 @@ fn initialize(connection: &mut Connection) -> Result<(), Error> {
     let transaction = connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
         .map_err(sqlite_error)?;
-    check_contents(&transaction, 0, 0)?;
+    check_contents(&transaction, 0, 0, &[])?;
+    schema::create(&transaction).map_err(sqlite_error)?;
     transaction
         .pragma_update(Some("main"), "application_id", APPLICATION_ID)
         .map_err(sqlite_error)?;
     transaction
         .pragma_update(Some("main"), "user_version", USER_VERSION)
         .map_err(sqlite_error)?;
-    check_contents(&transaction, APPLICATION_ID, USER_VERSION)?;
+    check_contents(&transaction, APPLICATION_ID, USER_VERSION, schema::OBJECTS)?;
     #[cfg(test)]
     tests::before_commit(&transaction);
     transaction.commit().map_err(sqlite_error)
@@ -359,6 +381,7 @@ fn check_contents(
     connection: &Connection,
     application_id: i32,
     user_version: i32,
+    objects: &[Object],
 ) -> Result<(), Error> {
     for (pragma, expected) in [
         ("application_id", application_id),
@@ -372,14 +395,7 @@ fn check_contents(
         }
     }
 
-    let has_schema: bool = connection
-        .query_row(
-            "SELECT EXISTS (SELECT 1 FROM main.sqlite_schema)",
-            (),
-            |row| row.get(0),
-        )
-        .map_err(sqlite_error)?;
-    if has_schema {
+    if !schema::matches(connection, objects).map_err(sqlite_error)? {
         return Err(Error::Malformed);
     }
     Ok(())

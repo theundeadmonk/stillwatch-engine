@@ -3,7 +3,8 @@
 //! They hold what `stillwatch-collector` can read: the registrations in the
 //! registry and the products of Windows Installer, as they were last seen, with
 //! what could not be read. They keep no history and do not combine the sources.
-//! **Nothing fills them yet.**
+//! Only [`record_enumeration_failure`](crate::record_enumeration_failure) writes
+//! to them, and only to `scope`. **No program calls it yet.**
 //!
 //! # Exact text
 //!

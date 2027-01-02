@@ -31,9 +31,20 @@ may see the directory's name when listing the drive root.
 `stillwatch-storage` can create a versioned SQLite database in that directory or
 verify an existing one. Neither operation takes a path. A new database has empty
 tables for the current registrations from the registry and Windows Installer,
-described in [`schema.rs`](crates/stillwatch-storage/src/schema.rs). **Nothing
+described in [`schema.rs`](crates/stillwatch-storage/src/schema.rs). **No program
 fills them yet.** Verification checks that exactly these tables exist, not what
 they contain.
+
+The library can also save one kind of progress: that listing the entries of a
+registry view or of Windows Installer failed for the whole machine. It keeps
+everything already known and marks it as uncertain. Each save must name the
+revision it follows, so a stale or repeated one is refused. It counts only if
+SQLite commits it and closes the database without an error.
+
+**No program uses this yet.** A failed save or a loss of power, even soon after a
+successful save, can leave a journal. Every later call then refuses the database,
+and there is no recovery. Safe recovery and a way to handle unconfirmed saves
+after a restart must come first.
 
 Setup is only for a known first installation. It creates the directory and the
 database, then writes their Windows file identities to a protected registry key,
@@ -42,8 +53,8 @@ process can tell the original directory and database from replacements, even
 exact copies. It also checks their owner and permissions before reading the
 database. The record is written once and never updated.
 
-If anything is unexpected, such as a missing record, a leftover journal or
-changed permissions, the call fails and leaves everything as it was. Nothing is
+If a check finds anything unexpected, such as a missing record, a leftover journal
+or changed permissions, the call fails and leaves everything as it was. Nothing is
 migrated, repaired, reset or deleted automatically, so these cases need manual
 attention:
 
@@ -61,8 +72,9 @@ attention:
   replace an existing database.
 
 Only one call can use the directory at a time, and none of them wait. A second
-setup is refused. Verification during another call reports that the database is
-busy, or that the record is missing or incomplete if setup is still running.
+setup is refused. Verifying or saving during another call reports that the
+database is busy, or that the record is missing or incomplete if setup is still
+running.
 
 These checks do not protect against administrators or offline changes. They do
 not notice edits made inside the original file or an older version restored over
@@ -559,8 +571,9 @@ The storage test also verifies its database in new processes that are given only
 the generated name. It starts them itself, as the ignored test
 `reopens_a_real_database_by_name`, which does nothing when run alone. This shows
 that a fresh process can verify the database after the handles used to create it
-are closed. The process that created it is still running. Restarting Windows and
-losing power are not tested.
+are closed. The process that created it is still running. The test also saves one
+made-up failure, then checks that saving is refused wherever verification is.
+Restarting Windows and losing power are not tested.
 
 To check access from a standard user account, set one or both of these variables
 to `1` first. At each pause the test prints one line, then waits for a newline or

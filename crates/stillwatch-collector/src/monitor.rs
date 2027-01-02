@@ -9,9 +9,11 @@ use std::time::{Duration, Instant};
 use crate::sys::{self, Event, Watched};
 use crate::{ANCESTORS, Outcome, Registration, Stop, UNINSTALL, View, open_watched, visit_watched};
 
+pub use changes::{ChangeKind, Direction, GapKind, MachineChange, MachineGap, MachineUpdate};
 pub use products::{MsiEvent, MsiMonitor};
 pub use users::{UserEvent, UserMonitor};
 
+mod changes;
 mod products;
 #[cfg(test)]
 mod tests;
@@ -78,13 +80,14 @@ pub enum MachineEvent {
 /// # Using the passes
 ///
 /// Each pass is a complete new reading of one view, like
-/// [`read_machine_registrations`](crate::read_machine_registrations). Nothing here
-/// keeps or compares passes, or tells what was installed, updated or removed.
+/// [`read_machine_registrations`](crate::read_machine_registrations).
+/// [`run`](Self::run) never keeps or compares passes.
+/// [`run_with_changes`](Self::run_with_changes) also tells what changed between them.
 ///
-/// Only compare passes over the same view for which [`Outcome::is_complete`] is
-/// true. Otherwise, never conclude from an entry that was not seen that it is gone.
-/// Keep what was last known and treat it as not covered for now. Even a complete pass
-/// has the [limits of this crate](crate#limits).
+/// To compare them yourself, use only passes over the same view for which
+/// [`Outcome::is_complete`] is true. Otherwise, never conclude from an entry that was
+/// not seen that it is gone. Keep what was last known and treat it as not covered for
+/// now. Even a complete pass has the [limits of this crate](crate#limits).
 ///
 /// # When a view is read again
 ///
@@ -173,6 +176,89 @@ impl MachineMonitor {
     pub fn run(self, visit: impl FnMut(MachineEvent)) -> Result<(), u32> {
         monitor_subkeys(&self.stop, &ANCESTORS, UNINSTALL, visit)
     }
+
+    /// Does the same as [`run`](Self::run), and also compares the passes over each view
+    /// and tells what changed. Everything is given to `visit` on the same thread. What a
+    /// pass showed comes right after its `End`.
+    ///
+    /// # What a change means
+    ///
+    /// A [`MachineChange`] is a difference that was seen between registrations of one
+    /// view. It does not prove that software was installed or removed. One installer can
+    /// change several entries, and one that uses a new key name gives an addition and a
+    /// removal. The views are never compared with each other.
+    ///
+    /// - Only passes whose `end` is `Ok` are compared. Gaps in some entries do not
+    ///   prevent that, and an entry that was listed is present even if it was not read.
+    /// - The first of them is only remembered and gives no change. So is a missing
+    ///   `Uninstall` key, as an empty list, if its parents could be opened and no entry
+    ///   was ever seen in that view. Nothing is kept after this returns.
+    /// - Names are compared without case, like Windows does.
+    /// - Only `DisplayVersion` is compared, and only as text of at most 512 UTF-16 units.
+    ///   One that is missing or unusable is no change, and the last usable one is kept.
+    /// - An entry counts as removed once two passes did not list it and a separate look at
+    ///   exactly this key finds it missing. The second must start at least 30 seconds
+    ///   after the first ended. A missing list never removes anything.
+    ///
+    /// An entry that is removed and added again within that time gives at most a new
+    /// version. Steps between passes are not seen.
+    ///
+    /// # Gaps
+    ///
+    /// A [`MachineGap`] tells what could not be compared. It comes once, and again only
+    /// after the problem was gone or became another.
+    ///
+    /// # When a view is read again
+    ///
+    /// This is as for [`run`](Self::run), except that a missing entry brings the next pass
+    /// forward to about 60 seconds after it was first missed. If its removal cannot be
+    /// confirmed then, it does not do so again until it was seen.
+    ///
+    /// # Memory
+    ///
+    /// `budget` is the most bytes to keep for one view. Only names and versions are kept,
+    /// and each entry also counts as about 220 bytes of its own. Both views and the pass
+    /// in progress together take at most three times the budget. This leaves out the
+    /// registration that is being read and what the allocator adds.
+    ///
+    /// What is known and what a pass adds must fit together. Otherwise everything known
+    /// about that view is forgotten, which gives [`GapKind::Budget`], and the next list
+    /// that fits starts over. All registrations are still given.
+    ///
+    /// # Errors
+    ///
+    /// The same as for [`run`](Self::run). Once stopped, no further change or gap is
+    /// given.
+    pub fn run_with_changes(
+        self,
+        budget: usize,
+        visit: impl FnMut(MachineUpdate),
+    ) -> Result<(), u32> {
+        changes::monitor_changes(&self.stop, &ANCESTORS, UNINSTALL, budget, visit)
+    }
+}
+
+/// Gets everything from [`monitor_views`].
+trait Visitor {
+    fn event(&mut self, event: MachineEvent);
+
+    /// Called after each `End`, unless the monitor is about to fail. Can give a time by
+    /// which to read the view again, but only if the pass reached the end. Fails only if
+    /// the monitor cannot go on.
+    fn finish(&mut self, view: View, outcome: Outcome) -> Result<Option<Instant>, u32>;
+}
+
+/// Only passes the events on.
+struct Raw<F>(F);
+
+impl<F: FnMut(MachineEvent)> Visitor for Raw<F> {
+    fn event(&mut self, event: MachineEvent) {
+        (self.0)(event);
+    }
+
+    fn finish(&mut self, _: View, _: Outcome) -> Result<Option<Instant>, u32> {
+        Ok(None)
+    }
 }
 
 /// Does the same for any key, so that tests never need the real one.
@@ -180,7 +266,16 @@ fn monitor_subkeys(
     stop: &Event,
     ancestors: &[&str],
     leaf: &str,
-    mut visit: impl FnMut(MachineEvent),
+    visit: impl FnMut(MachineEvent),
+) -> Result<(), u32> {
+    monitor_views(stop, ancestors, leaf, &mut Raw(visit))
+}
+
+fn monitor_views(
+    stop: &Event,
+    ancestors: &[&str],
+    leaf: &str,
+    visitor: &mut impl Visitor,
 ) -> Result<(), u32> {
     let start = Instant::now();
     let mut slots = [View::Bits64, View::Bits32].map(|view| Slot::new(view, start));
@@ -223,9 +318,13 @@ fn monitor_subkeys(
             |outcome| MachineEvent::End(view, outcome),
             || stop.is_set(),
             read,
-            &mut visit,
+            &mut |event| visitor.event(event),
         )?;
+        let latest = visitor.finish(view, outcome)?;
         slot.schedule.finish(Instant::now(), outcome);
+        if let Some(latest) = latest {
+            slot.schedule.bring_forward(latest);
+        }
     }
     Ok(())
 }
@@ -397,6 +496,11 @@ impl Schedule {
         };
         self.finished = now;
         self.due = now + delay;
+    }
+
+    /// Call this only after a pass that reached the end, so that retries stay as they are.
+    fn bring_forward(&mut self, latest: Instant) {
+        self.due = self.due.min(latest.max(self.finished + MIN_PAUSE));
     }
 
     /// Call this only for the first change after a pass that reached the end.

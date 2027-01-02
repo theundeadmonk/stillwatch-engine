@@ -458,8 +458,9 @@ All three first ask Windows to report changes, and nothing is read before each h
 slow start of one therefore leaves no time in which another already reads but this one
 notices nothing. A request that fails is reported as in the separate monitors and holds
 nobody up. This is still no snapshot. What changed before the first list that can be compared
-is only part of that list. If the 32-bit machine view changes while the 64-bit one is read for
-the first time, its first pass ends early and is tried again after a second.
+is only part of that list. If Windows reports a change to either machine view before its first
+pass is over, even before anything of it was read, that pass ends early and is tried again
+after a second. This is likelier for the 32-bit view, because it is read after the 64-bit one.
 
 - All callbacks must return promptly. They are called at the same time as each other, and must
   not wait for one another, run a monitor, read registrations or leave their thread

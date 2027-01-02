@@ -94,9 +94,10 @@ pub enum DesktopError {
 /// - A request that failed keeps nobody waiting, and is given as in the separate monitors. If
 ///   the one for other profiles failed and then works for the first sweep,
 ///   [`UserGap::Unguarded`](super::UserGap::Unguarded) is still given once.
-/// - The 32-bit view of the machine is read after the 64-bit one. If it changed since the
-///   start, its first pass ends with [`Stop::Changed`](crate::Stop::Changed) and is tried
-///   again after 1 second.
+/// - Both views of the machine are watched before either is read. If Windows reports a change
+///   to one before its first pass is over, even before anything of it was read, that pass ends
+///   with [`Stop::Changed`](crate::Stop::Changed) and is tried again after 1 second. This is
+///   likelier for the 32-bit view, because it is read after the 64-bit one.
 ///
 /// # Limits
 ///

@@ -17,11 +17,11 @@ mod tests;
 
 /// The least time from the end of the pass that first missed an entry to the start of
 /// one that can confirm it.
-const HOLD: Duration = Duration::from_secs(30);
+pub const HOLD: Duration = Duration::from_secs(30);
 /// From the end of that first pass to the next, without any change.
 const RECHECK: Duration = Duration::from_secs(60);
 /// The longest version that is compared, in UTF-16 units.
-const MAX_VERSION: usize = 512;
+pub const MAX_VERSION: usize = 512;
 /// What each entry costs besides its text. While arrays grow or are merged, an entry has
 /// up to three places. The rest is for the merge step and the allocations of its text.
 pub const ROW_COST: usize = 4 * size_of::<Row>();
@@ -248,10 +248,15 @@ impl Version {
             [units @ .., [0, 0]] => units,
             units => units,
         };
+        Self::from_units(units.iter().copied().map(u16::from_le_bytes))
+    }
+
+    /// Accepts only text that can be compared.
+    pub fn from_units(units: impl ExactSizeIterator<Item = u16>) -> Self {
         if units.len() > MAX_VERSION {
             return Self::TooLong;
         }
-        let text: Box<[u16]> = units.iter().copied().map(u16::from_le_bytes).collect();
+        let text: Box<[u16]> = units.collect();
         let mut is_blank = true;
         for char in char::decode_utf16(text.iter().copied()) {
             match char {
@@ -266,7 +271,7 @@ impl Version {
         }
     }
 
-    fn usable(&self) -> Option<&[u16]> {
+    pub fn usable(&self) -> Option<&[u16]> {
         match self {
             Self::Usable(text) => Some(text),
             _ => None,
@@ -884,7 +889,7 @@ impl<S: System, V: FnMut(MachineUpdate)> Host for InView<'_, S, V> {
     }
 }
 
-fn direction(previous: &[u16], current: &[u16]) -> Direction {
+pub fn direction(previous: &[u16], current: &[u16]) -> Direction {
     match compare_numbers(previous, current) {
         Some(Ordering::Less) => Direction::Higher,
         Some(Ordering::Greater) => Direction::Lower,
@@ -920,7 +925,7 @@ fn compare_numbers(first: &[u16], second: &[u16]) -> Option<Ordering> {
 }
 
 /// Takes only ASCII digits, unlike the standard library, which allows a sign.
-fn parse(digits: &[u16]) -> Option<u32> {
+pub fn parse(digits: &[u16]) -> Option<u32> {
     if digits.is_empty() {
         return None;
     }

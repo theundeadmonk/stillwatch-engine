@@ -21,7 +21,8 @@
 //! [`msi`] asks Windows Installer instead of reading these keys. It is separate, has
 //! its own types and limits, and is never compared with them here. [`MsiMonitor`]
 //! asks it about the machine and all users that are found, about once a minute and when
-//! Windows Installer logs something, until it is stopped.
+//! Windows Installer logs something, until it is stopped. On request it also tells what
+//! changed between the passes over each scope.
 //!
 //! This only reads. It never follows registry links, expands or interprets registry
 //! values, looks at the paths in them or runs any program it finds. Everything it
@@ -60,8 +61,8 @@ use sys::{Found, Key};
 
 pub use monitor::{
     ChangeKind, Direction, GapKind, MachineChange, MachineEvent, MachineGap, MachineMonitor,
-    MachineUpdate, MsiEvent, MsiMonitor, StopHandle, UserChange, UserEvent, UserGap, UserMonitor,
-    UserUpdate,
+    MachineUpdate, MsiChange, MsiChangeKind, MsiDeferral, MsiEvent, MsiGap, MsiMonitor, MsiUpdate,
+    StopHandle, UserChange, UserEvent, UserGap, UserMonitor, UserUpdate,
 };
 pub use profiles::{Candidate, Discovery, ListFailure, Sid, Source, discover_profiles};
 pub use users::read_user_registrations;

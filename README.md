@@ -371,8 +371,9 @@ Nothing here says that a list is complete:
 `MsiMonitor` finds the users and reads the products of the machine and both scopes of
 every user as described above, whether or not their profile is loaded. It does all of
 this again and again until it is stopped. Like the other monitors, it gives complete new
-passes, each with how it ended, and keeps, compares and classifies nothing. Each time it
-also gives the new result of `discover_profiles`.
+passes, each with how it ended, and does not classify installations or save a history.
+`MsiMonitor::run` does not compare the passes. Each time it also gives the new result of
+`discover_profiles`.
 
 Everything is read again about a minute after the last time. That also finds what Windows
 Installer does not log, such as some products that an administrator assigns. To be faster
@@ -398,6 +399,43 @@ library stays loaded until the process ends, once for all monitors.
 A user who is no longer listed is only not covered for now, and a product that was not
 seen may still be installed. The caller must keep what was last known.
 
+`MsiMonitor::run_with_changes` gives the same kind of passes and also compares those over
+each scope. It tells when a product code became installed there, when it no longer was and
+when the text of its `VersionString` changed. These are differences between what Windows
+Installer said at two times, not a history. They do not prove that a setup succeeded or that
+files exist. A setup for a single user that failed was seen to leave a registration that
+Windows kept reporting as installed, and such a product is given as installed too.
+
+- The first list of each scope is only remembered. Nothing is kept after the monitor stops.
+- Scopes and product codes are never compared with each other. An upgrade that uses a new
+  code is one product more and later one less. A product that is only advertised does not
+  count as installed.
+- A version that is missing or unusable is no change. One longer than 512 UTF-16 units is
+  reported as a gap. A change only says whether the version went up or down if both are
+  exactly three numbers within the limits of Windows Installer, which ignores a fourth.
+- A product counts as no longer installed once two passes at least 30 seconds apart did not
+  list it, or both gave it as only advertised. Windows leaves out unmanaged products of other
+  users that are only advertised, so those look like they are missing.
+- Every change is confirmed with a separate question about exactly that product. What is not
+  confirmed is reported as a gap, and what was known is kept. A failed pass changes nothing.
+- Products of a user can be newly installed or change while the profile is not loaded. They
+  only count as no longer installed while both lists of users have the user and the key in
+  `HKEY_USERS` can be opened. A user who is in neither list is forgotten, which is reported
+  and never counts as a removal.
+- The caller sets how many bytes to keep for each scope. If that is not enough, it is reported
+  as a gap, and the next list that fits starts over. All products are still given.
+
+An installation can be undone after Windows already showed its changes. So nothing is compared
+while the service of Windows Installer is busy, which the monitor only asks about and never
+changes. This is reported as a gap and tried again after one second, then ever later up to a
+minute. If the service cannot be asked or gives an unusual answer, nothing is compared either,
+without trying again early.
+
+A quiet service is only what was observed, not a guarantee. Its status can be late, and an
+installation can begin and end between two looks or pause between its parts. Any installation
+defers all scopes, so many in a row can delay changes for as long as they last. What changed
+before the first list that could be used, or between two passes, is never given.
+
 ## Build and test
 
 You need 64-bit Windows and stable Rust with the MSVC toolchain.
@@ -418,19 +456,20 @@ processor types are not tested.
 
 Normal test runs use made-up answers and read a few keys that every Windows
 system has. They never read the real registrations or list profiles. They load the
-library of Windows Installer but never ask it about products. One test asks Windows to
-report new events of Windows Installer in the Application log, but never looks at what
-one says or writes there.
+library of Windows Installer but never ask it about products or its service. One test
+asks Windows to report new events of Windows Installer in the Application log, but never
+looks at what one says or writes there.
 
-Four ignored tests need an elevated terminal. Each creates temporary keys in
+Five ignored tests need an elevated terminal. Each creates temporary keys in
 `HKLM\SOFTWARE`, named `sw5b-` plus 16 random hex digits, and removes them after use.
 Three use both views. One of these checks that removals are noticed, which takes more
-than a minute. The fourth uses only the 64-bit view, to check that a change while
-looking for users is noticed. It never lists or opens a profile. If a test is killed,
-restarting Windows discards the temporary keys.
+than a minute. The other two use only the 64-bit view. They check that a change while
+looking for users is noticed, and that a watch for names reports a new key but not a
+changed value. Neither lists or opens a profile. If a test is killed, restarting
+Windows discards the temporary keys.
 
 ```powershell
-cargo test --locked -p stillwatch-collector real_keys -- --ignored
+cargo test --locked -p stillwatch-collector --lib -- --ignored --test-threads=1
 ```
 
 ### Testing the writer service

@@ -1,5 +1,5 @@
 //! The two functions of Windows Installer that are used. `msi.dll` is loaded only
-//! for one pass, so programs that use this library do not import it.
+//! for one pass or batch of questions, so programs that use this library do not import it.
 
 use std::mem::transmute;
 use std::ptr::null;

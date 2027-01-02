@@ -58,7 +58,7 @@ const FIRST_BUFFER: usize = 64;
 
 /// Where Windows Installer keeps a product. The same product code in two scopes is
 /// two independent products. Not `Debug`, because it can be private.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Scope {
     /// Products for all users.
     Machine,
@@ -77,7 +77,7 @@ impl Scope {
         }
     }
 
-    fn user(&self) -> Option<&Sid> {
+    pub(crate) fn user(&self) -> Option<&Sid> {
         match self {
             Self::Machine => None,
             Self::UserManaged(sid) | Self::UserUnmanaged(sid) => Some(sid),
@@ -107,11 +107,7 @@ pub struct Product {
 impl Product {
     /// Uses only the property `State`, never whether there is a version.
     pub fn state(&self) -> State {
-        match &self.raw_state {
-            Property::Text(text) if text[..] == [u16::from(b'1')] => State::Advertised,
-            Property::Text(text) if text[..] == [u16::from(b'5')] => State::Installed,
-            _ => State::Unknown,
-        }
+        State::new(&self.raw_state)
     }
 
     fn has_gaps(&self) -> bool {
@@ -132,6 +128,16 @@ pub enum State {
     /// The property was not read or has any other content. It says nothing about
     /// whether the product is installed.
     Unknown,
+}
+
+impl State {
+    pub(crate) fn new(property: &Property) -> Self {
+        match property {
+            Property::Text(text) if text[..] == [u16::from(b'1')] => Self::Advertised,
+            Property::Text(text) if text[..] == [u16::from(b'5')] => Self::Installed,
+            _ => Self::Unknown,
+        }
+    }
 }
 
 /// What was found for one property. Not `Debug`, because it can be private.
@@ -235,6 +241,21 @@ pub fn read_products(scope: &Scope, visit: impl FnMut(Product) -> ControlFlow<()
         |context, user, code, name, value| installer.property(context, user, code, name, value),
         visit,
     )
+}
+
+/// Loads Windows Installer once to ask for properties of single products, and gives the
+/// function for that. It takes a scope, a product code from [`read_products`] and the name
+/// of a property. `max_units` is the most to read for one, with the NUL. Longer text is
+/// [`Property::Oversized`]. This lists nothing, but never use it during a pass.
+pub(crate) fn exact_products(
+    max_units: u32,
+) -> Result<impl Fn(&Scope, &str, &str) -> Property, u32> {
+    let installer = Installer::load()?;
+    Ok(move |scope: &Scope, code: &str, name: &str| {
+        read_up_to(max_units, |value| {
+            installer.property(scope.context(), scope.user(), code, name, value)
+        })
+    })
 }
 
 thread_local! {
@@ -341,9 +362,13 @@ fn parse_code(units: &[u16; CODE_BUFFER]) -> Option<(String, u128)> {
     Some((code, number))
 }
 
+fn read_property(query: impl FnMut(&mut [u16]) -> (u32, u32)) -> Property {
+    read_up_to(MAX_UNITS, query)
+}
+
 /// Reads one property, with one larger buffer if Windows asks for it. `query` is
 /// [`Installer::property`] for that property.
-fn read_property(mut query: impl FnMut(&mut [u16]) -> (u32, u32)) -> Property {
+fn read_up_to(max_units: u32, mut query: impl FnMut(&mut [u16]) -> (u32, u32)) -> Property {
     let mut buffer = vec![UNSET; FIRST_BUFFER];
     let mut has_grown = false;
     loop {
@@ -357,7 +382,7 @@ fn read_property(mut query: impl FnMut(&mut [u16]) -> (u32, u32)) -> Property {
             ERROR_SUCCESS => return Property::Invalid,
             // It would have fit.
             ERROR_MORE_DATA if length < buffer.len() => return Property::Invalid,
-            ERROR_MORE_DATA if units >= MAX_UNITS => return Property::Oversized { units },
+            ERROR_MORE_DATA if units >= max_units => return Property::Oversized { units },
             ERROR_MORE_DATA if has_grown => return Property::Changed,
             ERROR_MORE_DATA => {
                 buffer = vec![UNSET; length + 1];

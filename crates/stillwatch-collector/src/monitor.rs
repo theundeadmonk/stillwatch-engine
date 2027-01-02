@@ -10,7 +10,9 @@ use crate::sys::{self, Event, Watched};
 use crate::{ANCESTORS, Outcome, Registration, Stop, UNINSTALL, View, open_watched, visit_watched};
 
 pub use changes::{ChangeKind, Direction, GapKind, MachineChange, MachineGap, MachineUpdate};
-pub use products::{MsiEvent, MsiMonitor};
+pub use products::{
+    MsiChange, MsiChangeKind, MsiDeferral, MsiEvent, MsiGap, MsiMonitor, MsiUpdate,
+};
 pub use users::{UserChange, UserEvent, UserGap, UserMonitor, UserUpdate};
 
 mod changes;

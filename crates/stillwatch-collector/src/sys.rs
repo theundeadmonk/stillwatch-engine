@@ -1,5 +1,5 @@
 //! Thin wrappers around the Windows calls. All unsafe code is here, in `installer`, in
-//! `subscription` and, for tests, in `fixture`.
+//! `service`, in `subscription` and, for tests, in `fixture`.
 
 use std::cmp::Ordering;
 use std::ffi::CStr;
@@ -35,6 +35,7 @@ use crate::{KeyFailure, View, utf16};
 #[cfg(test)]
 pub mod fixture;
 pub mod installer;
+pub mod service;
 pub mod subscription;
 
 pub const READ_VALUES: REG_SAM_FLAGS = KEY_QUERY_VALUE;

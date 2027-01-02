@@ -206,7 +206,7 @@ fn combine(
 }
 
 /// Opens the user's key and closes it at once, so that Windows can unload it.
-fn probe(sid: &Sid) -> Result<(), KeyFailure> {
+pub(crate) fn probe(sid: &Sid) -> Result<(), KeyFailure> {
     let name = utf16(sid.as_str());
     Key::open(Some(&sys::users()), &name, View::Bits64, sys::READ_VALUES).map(drop)
 }

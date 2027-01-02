@@ -12,7 +12,7 @@ use windows_sys::Win32::Foundation::{
     ERROR_ACCESS_DENIED, ERROR_BAD_CONFIGURATION, ERROR_INVALID_HANDLE, ERROR_MOD_NOT_FOUND,
 };
 
-use super::{MsiEvent, MsiMonitor, Visit, monitor_products, pass};
+use super::{MsiEvent, MsiMonitor, Raw, Visit, monitor_products, pass};
 use crate::msi::{Outcome, Product, Property, Scope, Stop};
 use crate::sys::{self, Event};
 use crate::{Candidate, Discovery, KeyFailure, ListFailure, Sid, Source, utf16};
@@ -193,7 +193,7 @@ impl World {
                 self.wait(hint, left);
                 Ok(())
             },
-            |event| match event {
+            &mut Raw(|event| match event {
                 MsiEvent::Discovery(found, watch) => {
                     assert!(current.borrow().is_none(), "inside a pass");
                     assert_eq!(watch, self.watch.get());
@@ -214,7 +214,7 @@ impl World {
                     assert!(current.take() == Some(scope));
                     add(if outcome.end.is_ok() { ')' } else { 'x' });
                 }
-            },
+            }),
         )
     }
 
@@ -484,7 +484,7 @@ fn a_failed_wait_ends_the_monitor() {
             assert_eq!(left, secs(60));
             Err(ERROR_INVALID_HANDLE)
         },
-        |_| {},
+        &mut Raw(|_| {}),
     );
     assert_eq!(result, Err(ERROR_INVALID_HANDLE));
 }
@@ -518,11 +518,11 @@ fn another_thread_can_stop_an_idle_monitor() {
             |_, _| ended(Ok(())),
             Instant::now,
             |stop, hint, left| sys::wait(stop, hint, left),
-            |event| {
+            &mut Raw(|event| {
                 if let MsiEvent::End(..) = event {
                     send_end.send(()).expect("test is running");
                 }
-            },
+            }),
         );
         // Fails only if the test is over.
         let _ = send_result.send(returned);

@@ -3,6 +3,7 @@
 use std::fmt;
 use std::fs::File;
 
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use stillwatch_directory::{RecordedDirectory, open_recorded};
 
@@ -15,7 +16,7 @@ use crate::{
 mod tests;
 
 /// The value of `PRAGMA synchronous` that means FULL.
-const SYNCHRONOUS_FULL: i32 = 2;
+const SYNCHRONOUS_FULL: i64 = 2;
 
 /// Keeps what was confirmed before, along with the reasons to doubt it, and adds
 /// that coverage is incomplete.
@@ -164,30 +165,20 @@ pub fn save(
 /// with. Exclusive locking makes it keep the file even then, and the size limit
 /// makes it empty the file instead of only clearing the start.
 pub fn keep_journal(connection: &Connection) -> Result<(), Error> {
-    let locking_mode: String = connection
-        .query_row("PRAGMA main.locking_mode = EXCLUSIVE", (), |row| row.get(0))
-        .map_err(sqlite_error)?;
-    if locking_mode != "exclusive" {
-        return Err(Error::Sqlite(None));
-    }
-    let size_limit: i64 = connection
-        .query_row("PRAGMA main.journal_size_limit = 0", (), |row| row.get(0))
-        .map_err(sqlite_error)?;
-    if size_limit != 0 {
-        return Err(Error::Sqlite(None));
-    }
-    let journal_mode: String = connection
-        .query_row("PRAGMA main.journal_mode = TRUNCATE", (), |row| row.get(0))
-        .map_err(sqlite_error)?;
-    if journal_mode != "truncate" {
-        return Err(Error::Sqlite(None));
-    }
-    // This is only known once the schema has been read.
-    let synchronous: i32 = connection
-        .pragma_query_value(Some("main"), "synchronous", |row| row.get(0))
-        .map_err(sqlite_error)?;
-    if synchronous != SYNCHRONOUS_FULL {
-        return Err(Error::Sqlite(None));
+    for (pragma, expected) in [
+        ("locking_mode = EXCLUSIVE", ValueRef::Text(b"exclusive")),
+        ("journal_size_limit = 0", ValueRef::Integer(0)),
+        ("journal_mode = TRUNCATE", ValueRef::Text(b"truncate")),
+        // This is only known once the schema has been read.
+        ("synchronous", ValueRef::Integer(SYNCHRONOUS_FULL)),
+    ] {
+        let sql = format!("PRAGMA main.{pragma}");
+        let as_expected = connection
+            .query_row(&sql, (), |row| Ok(row.get_ref(0)? == expected))
+            .map_err(sqlite_error)?;
+        if !as_expected {
+            return Err(Error::Sqlite(None));
+        }
     }
     Ok(())
 }

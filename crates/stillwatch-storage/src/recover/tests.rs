@@ -7,9 +7,9 @@ use std::sync::LazyLock;
 
 use stillwatch_directory::Error as DirectoryError;
 
-use super::{JOURNAL_MAGIC, MAX_DATABASE_LEN, MAX_JOURNAL_LEN, RECORD_LEN, SECTOR_SIZE, recover};
+use super::{JOURNAL_MAGIC, MAX_PAGES, RECORD_LEN, SECTOR_SIZE, bytes, number, recover};
 use crate::save::Request;
-use crate::save::tests::save_mapped;
+use crate::save::tests::{map, map_file, save_mapped};
 use crate::tests::{FIRST_FAILURE, Fixture, altered_database, snapshot};
 use crate::{EnumerationFailure, Error, MachineSource, begin_writing};
 
@@ -66,6 +66,70 @@ static UNSYNCED: LazyLock<Interrupted> = LazyLock::new(|| {
     connection.close().expect("close database");
     assert!(journal.len() > SECTOR_SIZE, "has a record");
     assert!(database == before, "not written yet");
+    Interrupted {
+        before,
+        database,
+        journal,
+    }
+});
+
+/// A large transaction that made the database longer, and whose journal Windows
+/// could not empty. No program makes one yet. Another source was saved before.
+static GROWN: LazyLock<Interrupted> = LazyLock::new(|| {
+    let fixture = Fixture::new("recover-grown");
+    fixture.create().expect("create database");
+    let other = Request {
+        source: MachineSource::WindowsInstaller,
+        ..FIRST_FAILURE
+    };
+    assert_eq!(fixture.save(other), Ok(1));
+    let open = || {
+        let connection = fixture.open();
+        // Otherwise SQLite writes changes early, with another header in the journal.
+        connection
+            .execute_batch("PRAGMA cache_spill = OFF")
+            .expect("keep changes in memory");
+        connection
+    };
+    let connection = open();
+    connection
+        .execute_batch(
+            "BEGIN;
+             INSERT INTO scope(kind, sid, revision, confirmed, confirmed_at, attempted,
+                outcome, has_gaps, uncertainty)
+             VALUES ('r32', '', 1, 1, 100, 100, 'ok', 0, 0);
+             WITH RECURSIVE entry(id) AS
+                (SELECT 1 UNION ALL SELECT id + 1 FROM entry WHERE id < 400)
+             INSERT INTO registration(id, kind, sid, name, key_status, observed)
+                SELECT id, 'r32', '', CAST(printf('%08d', id) AS BLOB), 'ok', 100
+                FROM entry;
+             INSERT INTO reg_value(entry, slot, status, observed, confirmed_at, type, raw)
+                SELECT id, 0, 'data', 100, 100, 1, zeroblob(3000) FROM registration;
+             COMMIT;",
+        )
+        .expect("save entries");
+    connection.close().expect("close database");
+    let (before, journal) = read(&fixture);
+    assert!(journal.is_empty());
+
+    let mut connection = open();
+    let transaction = begin_writing(&mut connection).expect("begin");
+    transaction
+        .execute_batch(
+            "UPDATE scope SET revision = 2, confirmed = 2 WHERE kind = 'r32';
+             UPDATE reg_value SET raw = CAST(printf('%03000d', entry) AS BLOB);
+             INSERT INTO reg_value(entry, slot, status, observed, confirmed_at, type, raw)
+                SELECT id, 1, 'data', 200, 200, 1, zeroblob(3000) FROM registration
+                WHERE id <= 20;",
+        )
+        .expect("change entries");
+    let mapping = map(&transaction);
+    transaction.commit().expect("commit");
+    connection.close().expect("close database");
+    drop(mapping);
+    let (database, journal) = read(&fixture);
+    assert!(database.len() >= before.len() + 10 * PAGE, "grew");
+    assert!(journal.len() > 1 << 20, "large journal");
     Interrupted {
         before,
         database,
@@ -142,6 +206,135 @@ fn a_partly_written_database_is_restored() {
     }
 }
 
+/// The start of one database, then the rest of another, cut to `length`.
+fn mixed(start: &[u8], rest: &[u8], length: usize) -> Vec<u8> {
+    [start, &rest[start.len()..length]].concat()
+}
+
+#[test]
+fn a_save_that_added_pages_is_undone() {
+    let fixture = Fixture::new("recover-added");
+    let Interrupted {
+        before,
+        database: after,
+        journal,
+    } = &*GROWN;
+    let (old, new) = (before.len(), after.len());
+    let half = old / PAGE / 2 * PAGE;
+    for (name, database) in [
+        ("nothing written", before.clone()),
+        ("first page written", mixed(&after[..PAGE], before, old)),
+        ("half written", mixed(&after[..half], before, old)),
+        ("some pages added", after[..old + 3 * PAGE].to_vec()),
+        ("all written", after.clone()),
+        // SQLite was interrupted while it undid the save.
+        ("shortened", after[..old].to_vec()),
+        ("half restored", mixed(&before[..half], after, old)),
+        // It could not shorten the database, and the journal is still there.
+        ("half restored, surplus", mixed(&before[..half], after, new)),
+        ("restored, surplus", mixed(before, after, new)),
+    ] {
+        write(&fixture, &database, journal);
+        assert_eq!(fixture.recover(), Ok(()), "{name}");
+        assert_recovered(&fixture, before, name);
+    }
+}
+
+#[test]
+fn surplus_pages_are_removed_once_the_database_is_released() {
+    let fixture = Fixture::new("recover-surplus");
+    let save = &*GROWN;
+    write(&fixture, &save.database, &save.journal);
+    let mapping = map_file(fixture.database());
+
+    // SQLite undoes the save, but cannot shorten the database. Nor can recovery.
+    for attempt in ["first", "again"] {
+        let result = fixture.recover();
+        assert!(matches!(result, Err(Error::Io(_))), "{attempt}: {result:?}");
+        let (database, journal) = read(&fixture);
+        let (restored, surplus) = database.split_at(save.before.len());
+        assert!(restored == save.before, "{attempt}");
+        assert!(surplus == &save.database[restored.len()..], "{attempt}");
+        assert!(journal.is_empty(), "{attempt}");
+    }
+    drop(mapping);
+    assert_eq!(fixture.recover(), Ok(()));
+    assert_recovered(&fixture, &save.before, "released");
+}
+
+#[test]
+fn surplus_pages_of_another_file_are_kept() {
+    let fixture = Fixture::new("recover-other");
+    let mut database = GROWN.before.clone();
+    database.extend([0; PAGE]);
+    fixture.write(&database);
+    let checks = Cell::new(0);
+    let replaced_later = |_: &fs::File| match checks.replace(checks.get() + 1) {
+        0 => Ok(()),
+        _ => Err(DirectoryError::FileMismatch),
+    };
+    let result = recover(fixture.path(), replaced_later, |_| Ok(()));
+    assert_eq!(result, Err(Error::ReplacedFile));
+    assert!(read(&fixture) == (database, Vec::new()));
+}
+
+#[test]
+fn a_save_that_does_not_fit_the_database_is_refused_unchanged() {
+    let fixture = Fixture::new("recover-unrelated");
+    let save = &*GROWN;
+    let old = save.before.len();
+    let counter = number(&save.before, 24);
+    assert_eq!(number(&save.database, 24), counter + 1);
+    let with_counter = |counter| {
+        let mut database = save.database.clone();
+        set(&mut database, 24, counter);
+        set(&mut database, 92, counter);
+        database
+    };
+    let with_count = |pages| {
+        let mut database = save.database[..old].to_vec();
+        set(&mut database, 28, pages);
+        database
+    };
+    let mut without_count = save.database.clone();
+    set(&mut without_count, 92, counter);
+    let original_pages = (old / PAGE) as u32;
+    for (name, database, expected) in [
+        ("same counter", with_counter(counter), Error::SidecarPresent),
+        (
+            "later counter",
+            with_counter(counter + 2),
+            Error::SidecarPresent,
+        ),
+        (
+            "counts fewer pages",
+            with_count(original_pages - 1),
+            Error::SidecarPresent,
+        ),
+        (
+            "cut",
+            save.database[..old - PAGE].to_vec(),
+            Error::SidecarPresent,
+        ),
+        (
+            "counts too many pages",
+            with_count(MAX_PAGES + 1),
+            Error::Malformed,
+        ),
+        ("count is not valid", without_count, Error::Malformed),
+    ] {
+        write(&fixture, &database, &save.journal);
+        assert_refused(&fixture, expected, name);
+    }
+
+    // SQLite would restore everything before this record, then stop silently.
+    let mut journal = save.journal.clone();
+    let last = journal.len() - RECORD_LEN;
+    journal[last + 4 + 96] ^= 1;
+    write(&fixture, &save.database, &journal);
+    assert_refused(&fixture, Error::SidecarPresent, "damaged last record");
+}
+
 #[test]
 fn an_unsynced_journal_is_emptied() {
     let fixture = Fixture::new("recover-emptied");
@@ -176,14 +369,20 @@ fn a_damaged_database_is_refused_unchanged() {
          INSERT INTO registration(kind, sid, name, key_status, observed)
          VALUES ('r64', '', x'6100', 'ok', 100)",
     );
-    for (name, database) in [
+    let other_schema = altered_database("recover-schema", "DROP TABLE discovery");
+    for (name, mut database) in [
         ("page", damaged(&UNSYNCED.database)),
         ("reference", without_scope),
+        ("schema", other_schema),
     ] {
         for journal in [&[][..], &UNSYNCED.journal] {
             write(&fixture, &database, journal);
             assert_refused(&fixture, Error::Malformed, name);
         }
+        // Surplus pages are only removed from a sound database.
+        database.extend([0; PAGE]);
+        fixture.write(&database);
+        assert_refused(&fixture, Error::Malformed, name);
     }
 }
 
@@ -221,7 +420,7 @@ fn name_super_journal(journal: &mut Vec<u8>) {
 fn unrecognized_journals_are_refused_unchanged() {
     const FIRST: usize = SECTOR_SIZE;
     const SECOND: usize = FIRST + RECORD_LEN;
-    let synced_cases: [(&str, Change); 23] = [
+    let synced_cases: [(&str, Change); 24] = [
         ("one zero", |journal| *journal = vec![0]),
         ("short header", |journal| journal.truncate(SECTOR_SIZE - 1)),
         ("short record", |journal| {
@@ -260,6 +459,10 @@ fn unrecognized_journals_are_refused_unchanged() {
         ("first page of another length", |journal| {
             set(journal, SECOND + 4 + 28, 12)
         }),
+        // SQLite would ignore the count in it.
+        ("first page without a valid count", |journal| {
+            journal[SECOND + 4 + 95] ^= 1
+        }),
         // As if SQLite had written changes before the end of the transaction.
         ("second header", |journal| {
             journal.resize(journal.len().next_multiple_of(SECTOR_SIZE), 0);
@@ -269,7 +472,7 @@ fn unrecognized_journals_are_refused_unchanged() {
     ];
     let unsynced_cases: [(&str, Change); 4] = [
         ("unsynced, too large", |journal| {
-            journal.resize(MAX_JOURNAL_LEN as usize + 1, 0)
+            journal.resize(SECTOR_SIZE + 11 * RECORD_LEN + 1, 0)
         }),
         ("unsynced, other length", |journal| set(journal, 16, 12)),
         ("unsynced, padding", |journal| journal[28] = 1),
@@ -303,14 +506,9 @@ fn a_database_of_another_length_is_refused_unchanged() {
     let whole = save.before.len();
     for (name, database, expected) in [
         (
-            "grown",
-            resized(whole + PAGE, pages + 1),
-            Error::SidecarPresent,
-        ),
-        (
-            "grown, old header",
+            "longer than counted",
             resized(whole + PAGE, pages),
-            Error::Malformed,
+            Error::SidecarPresent,
         ),
         (
             "partly grown",
@@ -323,17 +521,22 @@ fn a_database_of_another_length_is_refused_unchanged() {
         assert_refused(&fixture, expected, name);
     }
 
+    // SQLite had not started to change the database when it left this journal.
+    let mut database = UNSYNCED.database.clone();
+    database.extend([0; PAGE]);
+    write(&fixture, &database, &UNSYNCED.journal);
+    assert_refused(&fixture, Error::SidecarPresent, "unsynced, surplus");
+
+    // Without a journal, nothing explains missing pages.
+    fixture.write(&resized(whole, pages + 1));
+    assert_refused(&fixture, Error::Malformed, "no journal, pages missing");
+
     // Nothing writes the new part, so this is quick.
-    let length = MAX_DATABASE_LEN + PAGE as u64;
-    write(
-        &fixture,
-        &resized(whole, (length / PAGE as u64) as u32),
-        b"",
-    );
+    fixture.write(&resized(whole, MAX_PAGES + 1));
     fs::OpenOptions::new()
         .write(true)
         .open(fixture.database())
-        .and_then(|file| file.set_len(length))
+        .and_then(|file| file.set_len(bytes(MAX_PAGES + 1)))
         .expect("extend database");
     assert_eq!(fixture.recover(), Err(Error::Unsupported));
 }
@@ -361,7 +564,8 @@ fn other_files_are_refused_before_and_after() {
     assert!(read(&fixture) == (save.before.clone(), Vec::new()));
 }
 
-/// Recovery relies on this.
+/// Recovery allows for added pages, but this save has none of the limits that adding
+/// many would need, described in `src/recover.rs`.
 #[test]
 fn saving_never_makes_the_database_larger() {
     let fixture = Fixture::new("recover-growth");

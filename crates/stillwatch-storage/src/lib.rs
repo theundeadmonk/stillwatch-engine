@@ -111,11 +111,14 @@
 //! save.
 //!
 //! Recovery lets SQLite undo an interrupted save only if the journal looks exactly
-//! like one from a [`MachinePass`] and the database still has its original length.
+//! like one from a single transaction that never shortened the database, and if the
+//! start and length of the database fit it. The save can have added pages.
 //! If SQLite had not finished writing the journal, it had not touched the database,
 //! so the journal is emptied once the database has passed every check. Recovery
-//! always looks for damage in the whole database, in a new read-only connection,
-//! then checks both files again.
+//! always looks for damage in the whole database, in a new read-only connection.
+//! Only then, and only beside an empty journal, does it cut off whole pages after
+//! the end of the database, which SQLite leaves if Windows refuses to shorten the
+//! file. Last, it checks both files again.
 //!
 //! # Concurrency
 //!
@@ -138,11 +141,16 @@
 //! - Any other version is refused and left as it is, whether older or newer.
 //! - A failed or interrupted save can leave data in the journal. Everything but
 //!   recovery then refuses the database and leaves both files alone.
-//! - Recovery is for a process that ended during a save and for a journal that
-//!   Windows could not empty. Losing power was not tested. It refuses a journal it
-//!   does not recognize, a database that grew, shrank or is over 64 MiB, and
-//!   anything damaged. Those cases need manual attention. It cannot tell whether a
-//!   journal that looks right was altered.
+//! - Recovery is for a process that ended during a save and for files that Windows
+//!   could not shorten. Losing power was not tested. It refuses a journal it does
+//!   not recognize, a database that does not fit its journal, lacks pages or is
+//!   over 64 MiB, and anything damaged. Those cases need manual attention.
+//! - Recovery compares headers, counters and checksums, but these authenticate
+//!   nothing. It cannot tell whether a journal that looks right was altered or
+//!   belongs to the database. Nor can it tell surplus pages that SQLite left from
+//!   anything else added to the end of the file, so it removes both.
+//! - Recovery cannot be taken back once SQLite starts to undo a save. If it fails
+//!   after that, or after it removed surplus pages, the files have changed.
 //! - A revision only orders the saves of one source that were kept. It reveals a
 //!   competing save, but not whether an unconfirmed one was kept, nor whether the
 //!   source itself changed or a result is fresh. Recovery cannot tell either.
@@ -216,9 +224,9 @@ pub enum Error {
     Directory(stillwatch_directory::Error),
     /// The journal is not empty, or there is a WAL or shared-memory file. When
     /// creating, any existing journal counts, and when recovering, only one that
-    /// is not recognized. Everything was left in place, with one exception: if the
-    /// journal is still not empty after a save or after SQLite undid one, the
-    /// database may have changed.
+    /// is not recognized or does not fit the database. Everything was left in
+    /// place, with one exception: if the journal is still not empty after a save or
+    /// after SQLite undid one, the database may have changed.
     SidecarPresent,
     /// A file or link already has the name of the database or its journal.
     AlreadyExists,
@@ -238,8 +246,8 @@ pub enum Error {
     Unsupported,
     /// Not a SQLite database, damaged, or with missing, changed or unexpected
     /// schema objects. When beginning a pass or saving, also a revision that cannot
-    /// be continued, and when recovering, also an unexpected length or damage in
-    /// the tables.
+    /// be continued, and when recovering, also missing pages or damage in the
+    /// tables.
     Malformed,
     /// Another call is using the directory, or another program is using the
     /// directory or the database in a conflicting way.

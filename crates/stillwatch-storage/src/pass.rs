@@ -12,23 +12,29 @@ use crate::{Checked, EnumerationFailure, Error, MachineSource, SaveError, direct
 mod tests;
 
 /// Undoes a save that was interrupted, if the journal shows one, then checks the
-/// whole database and that the journal is empty. Without an interrupted save,
-/// this only checks. Success allows one pass to begin.
+/// whole database and that the journal is empty. Without an interrupted save or
+/// surplus pages, this only checks. Success allows one pass to begin.
 ///
-/// This only recovers from a process that ended, or from a journal that Windows
-/// could not empty, while a [`MachinePass`] was saving. An unfamiliar journal, or a
-/// database whose length changed, is refused and left as it is. SQLite itself
-/// restores the database. Neither file is ever replaced or deleted.
+/// This only recovers from a process that ended, or from a file that Windows could
+/// not shorten, during a save or an earlier recovery. An unfamiliar journal, or one
+/// that does not fit the database, is refused and both files are left as they are.
+/// SQLite itself restores the database. Neither file is ever replaced or deleted.
+///
+/// If the file is longer than the database in it, and that passes every check,
+/// **the surplus pages are cut off**. SQLite can leave them when it undoes a save,
+/// but anything that was added to the end of the file looks the same. This cannot
+/// be undone. While another program has the file mapped into memory, it fails with
+/// [`Error::Io`].
 ///
 /// Success says nothing about which saves lasted. An earlier save that was
 /// unconfirmed may have been kept or undone. Discard everything from before this
 /// call, as described in [starting over](crate#starting-over).
 ///
 /// **After any error, the caller must stop using the database, even if the journal
-/// is empty now and [`verify_existing`] would succeed.** Recovery may already have
-/// changed the database or emptied the journal, and only this function finds
-/// damage inside the tables. It checks everything again each time, so only its
-/// success ends this. Do not call it in a loop.
+/// is empty now and [`verify_existing`] would succeed.** Once SQLite has started to
+/// undo a save, there is no way back, so an error can leave changed files. Only this
+/// function finds surplus pages and damage inside the tables. It checks everything
+/// again each time, so only its success ends this. Do not call it in a loop.
 ///
 /// The caller must meet the [caller obligations](crate#caller-obligations).
 /// Only the service may call this, after checking its own token. Setup and

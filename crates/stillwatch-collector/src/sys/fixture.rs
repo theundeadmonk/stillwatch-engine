@@ -1,5 +1,6 @@
 //! Disposable registry keys for the ignored tests. They are volatile, so Windows
-//! discards them at the latest when it restarts.
+//! discards them at the latest when it restarts. This also has what other tests need from
+//! Windows.
 
 use std::collections::hash_map::RandomState;
 use std::hash::{BuildHasher, Hasher};
@@ -11,7 +12,10 @@ use windows_sys::Win32::Foundation::{ERROR_SUCCESS, LocalFree};
 use windows_sys::Win32::Security::Authorization::{
     ConvertStringSecurityDescriptorToSecurityDescriptorW, SDDL_REVISION_1,
 };
-use windows_sys::Win32::Security::{PSECURITY_DESCRIPTOR, SECURITY_ATTRIBUTES};
+use windows_sys::Win32::Security::{
+    ImpersonateSelf, PSECURITY_DESCRIPTOR, RevertToSelf, SECURITY_ATTRIBUTES,
+    SECURITY_IMPERSONATION_LEVEL,
+};
 use windows_sys::Win32::System::Registry::{
     KEY_SET_VALUE, REG_CREATED_NEW_KEY, REG_OPTION_VOLATILE, RegCreateKeyExW, RegDeleteKeyExW,
     RegSetValueExW,
@@ -39,6 +43,25 @@ pub fn handle_count() -> u32 {
     let succeeded = unsafe { GetProcessHandleCount(GetCurrentProcess(), &mut count) };
     assert_ne!(succeeded, 0, "count handles");
     count
+}
+
+/// Runs `act` while this thread impersonates the account of this process, which needs no
+/// privilege. Only call this on a thread that does nothing else.
+pub fn impersonate<T>(level: SECURITY_IMPERSONATION_LEVEL, act: impl FnOnce() -> T) -> T {
+    struct Revert;
+    impl Drop for Revert {
+        fn drop(&mut self) {
+            // SAFETY: this only concerns the current thread.
+            let succeeded = unsafe { RevertToSelf() };
+            assert!(succeeded != 0 || thread::panicking(), "stop impersonating");
+        }
+    }
+
+    // SAFETY: this only concerns the current thread.
+    let succeeded = unsafe { ImpersonateSelf(level) };
+    assert_ne!(succeeded, 0, "impersonate");
+    let _revert = Revert;
+    act()
 }
 
 /// A new key directly under `HKLM\SOFTWARE` in one view. On drop it removes the

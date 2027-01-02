@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::Foundation::ERROR_ACCESS_DENIED;
 
-use super::{NextSweep, StopHandle, back_off, wait_for_sweep};
+use super::{NextSweep, StopHandle, ahead, back_off, wait_for_sweep};
 use crate::msi::{Outcome, Product, Scope, Stop, read_products};
 use crate::sys::subscription::Subscription;
 use crate::sys::{self, Event};
@@ -162,7 +162,7 @@ impl MsiMonitor {
     /// finding users, reading products or asking for events are never errors here. They
     /// are in the events.
     pub fn run(self, visit: impl FnMut(MsiEvent)) -> Result<(), u32> {
-        self.monitor(&mut Raw(visit))
+        monitor(&self.stop, Subscription::open, &mut Raw(visit))
     }
 
     /// Does the same as [`run`](Self::run), and also compares the passes over each scope
@@ -254,20 +254,37 @@ impl MsiMonitor {
     ///
     /// The same as for [`run`](Self::run).
     pub fn run_with_changes(self, budget: usize, visit: impl FnMut(MsiUpdate)) -> Result<(), u32> {
-        self.monitor(&mut changes::tracker(&self.stop, budget, visit))
+        let mut tracker = changes::tracker(&self.stop, budget, visit);
+        monitor(&self.stop, Subscription::open, &mut tracker)
     }
+}
 
-    fn monitor(&self, visitor: &mut impl Visitor) -> Result<(), u32> {
-        monitor_products(
-            &self.stop,
-            Subscription::open,
-            discover_profiles,
-            |scope, visit| read_products(scope, visit),
-            Instant::now,
-            |stop, hint, left| sys::wait(stop, hint, left),
-            visitor,
-        )
-    }
+/// Asks Windows for events now. What this returns does the same as
+/// [`MsiMonitor::run_with_changes`], but begins with this request.
+pub(super) fn prepare(
+    stop: &Event,
+    budget: usize,
+    visit: impl FnMut(MsiUpdate),
+) -> impl FnOnce() -> Result<(), u32> {
+    let watch = ahead(Subscription::open);
+    let mut tracker = changes::tracker(stop, budget, visit);
+    move || monitor(stop, watch, &mut tracker)
+}
+
+fn monitor(
+    stop: &Event,
+    watch: impl FnMut() -> Result<Subscription, u32>,
+    visitor: &mut impl Visitor,
+) -> Result<(), u32> {
+    monitor_products(
+        stop,
+        watch,
+        discover_profiles,
+        |scope, visit| read_products(scope, visit),
+        Instant::now,
+        |stop, hint, left| sys::wait(stop, hint, left),
+        visitor,
+    )
 }
 
 /// Gets everything from [`monitor_products`]. The functions that can fail do so only if
@@ -314,7 +331,7 @@ type Visit<'a> = &'a mut dyn FnMut(Product) -> ControlFlow<()>;
 /// nor time. `watch` gives something whose event is set by a hint.
 fn monitor_products<W: AsRef<Event>>(
     stop: &Event,
-    watch: impl Fn() -> Result<W, u32>,
+    mut watch: impl FnMut() -> Result<W, u32>,
     discover: impl Fn() -> Discovery,
     read: impl Fn(&Scope, Visit) -> Outcome,
     now: impl Fn() -> Instant,

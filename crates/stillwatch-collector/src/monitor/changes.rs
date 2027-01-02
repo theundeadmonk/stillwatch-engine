@@ -8,9 +8,12 @@ use std::time::{Duration, Instant};
 
 use windows_sys::Win32::System::Registry::REG_SZ;
 
-use super::{MachineEvent, Visitor, monitor_views};
+use super::{MachineEvent, Visitor, ahead, monitor_views};
 use crate::sys::{self, Event, Key};
-use crate::{KeyFailure, Outcome, Registration, Stop, Value, Values, View, open_ancestors, utf16};
+use crate::{
+    KeyFailure, Outcome, Registration, Stop, Value, Values, View, open_ancestors, open_watched,
+    utf16,
+};
 
 #[cfg(test)]
 mod tests;
@@ -109,17 +112,45 @@ pub fn monitor_changes(
     budget: usize,
     visit: impl FnMut(MachineUpdate),
 ) -> Result<(), u32> {
+    let open = |view| open_watched(ancestors, leaf, view);
+    let mut tracker = tracker(stop, ancestors, leaf, budget, visit);
+    monitor_views(stop, open, &mut tracker)
+}
+
+/// Asks Windows to report changes in both views now. What this returns does the same as
+/// [`monitor_changes`], but begins with these two requests, whatever came of them.
+pub fn prepare<'a>(
+    stop: &'a Event,
+    ancestors: &'a [&'a str],
+    leaf: &'a str,
+    budget: usize,
+    visit: impl FnMut(MachineUpdate),
+) -> impl FnOnce() -> Result<(), u32> {
+    let [mut native, mut other] =
+        [View::Bits64, View::Bits32].map(|view| ahead(move || open_watched(ancestors, leaf, view)));
+    let mut tracker = tracker(stop, ancestors, leaf, budget, visit);
+    move || {
+        let open = |view| match view {
+            View::Bits64 => native(),
+            View::Bits32 => other(),
+        };
+        monitor_views(stop, open, &mut tracker)
+    }
+}
+
+fn tracker<'a>(
+    stop: &'a Event,
+    ancestors: &'a [&'a str],
+    leaf: &'a str,
+    budget: usize,
+    visit: impl FnMut(MachineUpdate),
+) -> impl Visitor {
     let system = Live {
         stop,
         ancestors,
         leaf,
     };
-    monitor_views(
-        stop,
-        ancestors,
-        leaf,
-        &mut Tracker::new(system, budget, visit),
-    )
+    Tracker::new(system, budget, visit)
 }
 
 /// Everything that is asked while comparing, so that tests can give made-up answers.

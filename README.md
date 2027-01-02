@@ -275,7 +275,7 @@ Beyond the limits above:
 `UserMonitor` finds the users and reads each of them as described above, then reads a
 user again when something seems to have changed. It runs until it is stopped. Like
 `MachineMonitor`, it gives complete new passes, each with how it ended, and does not
-compare them, classify installations or save a history.
+classify installations or save a history. `UserMonitor::run` does not compare the passes.
 
 Windows only reports that something below `HKEY_USERS` changed, not for whom. After a
 report, or after a minute without one, the monitor looks for users again. It compares
@@ -302,6 +302,35 @@ A user who is no longer listed, or whose profile was unloaded, is only not cover
 now. The caller must keep what was last known about them. It is never proof that
 software was removed. Names and times can also stay the same after a change, which is
 then only noticed by the pass after 15 minutes.
+
+`UserMonitor::run_with_changes` gives the same kind of passes and also compares those over
+each user. Names, versions and removals follow the rules of
+`MachineMonitor::run_with_changes`, and users are never compared with each other. A
+profile can be unloaded, or another one loaded under the same SID, so there is more to it:
+
+- Lists are only compared like those of the machine while the profile stays listed in
+  `HKEY_USERS` and accessible. After anything else, the next list starts over. Versions of
+  entries in both lists are still compared, although they can be from different profiles.
+  Entries that are only in one of them are reported as two counts, not as added or
+  removed.
+- While a complete list of `HKEY_USERS` is not available, nothing is removed, and no first
+  list is remembered. The user is read once more when it is available again.
+- If only `Uninstall` is missing, what is known is kept, and missing entries have to be
+  confirmed from the beginning. It counts as an empty list only if no entry was ever seen.
+- The monitor also asks Windows to report names that are added or removed directly below
+  `HKEY_USERS`. After such a report, every user starts over and is read once more. If
+  Windows refuses, nothing is compared, which is reported as a gap.
+- A user is forgotten once neither of the two lists has them, which is reported with the
+  number of entries that were known. This never counts as a removal. While one of the
+  lists cannot be read, nobody is forgotten, so users who are gone keep taking memory.
+- The caller sets how many bytes to keep for each user. There is no limit for all users
+  together.
+
+That report is a hint and no proof. Windows was seen to send it when a profile is loaded,
+but not reliably when one is unloaded, and a very quick replacement can go unnoticed. It
+also does not say whose profile it was. On a computer where other profiles are loaded
+often, everyone is read more often, additions and removals can become mere counts, and
+removals may never be confirmed.
 
 ### Reading the products of Windows Installer
 

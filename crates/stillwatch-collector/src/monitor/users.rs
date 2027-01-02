@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{
-    GAP_RETRY, NextSweep, REFRESH, StopHandle, Visit, back_off, pass, pause, wait_for_sweep,
+    GAP_RETRY, NextSweep, REFRESH, Raw, StopHandle, Visit, back_off, pass, pause, wait_for_sweep,
 };
 use crate::sys::{self, Event, Key, Watched};
 use crate::users::fingerprint;
@@ -17,6 +17,9 @@ use crate::{
     read_user_registrations,
 };
 
+pub use changes::{UserChange, UserGap, UserUpdate};
+
+mod changes;
 #[cfg(test)]
 mod tests;
 
@@ -78,13 +81,14 @@ pub enum UserEvent {
 /// # Using the passes
 ///
 /// Each pass is a complete new reading of one user with
-/// [`read_user_registrations`], and has all its limits. Nothing here keeps
-/// registrations or tells what was installed, updated or removed.
+/// [`read_user_registrations`], and has all its limits. [`run`](Self::run) never keeps
+/// or compares registrations. [`run_with_changes`](Self::run_with_changes) also tells
+/// what changed between the passes over one user.
 ///
-/// Only compare passes over the same user for which [`Outcome::is_complete`] is true.
-/// Otherwise, such as when a profile is unloaded, never conclude from an entry that was
-/// not seen that it is gone. Keep what was last known and treat it as not covered for
-/// now.
+/// To compare them yourself, only use passes over the same user for which
+/// [`Outcome::is_complete`] is true. Otherwise, such as when a profile is unloaded, never
+/// conclude from an entry that was not seen that it is gone. Keep what was last known and
+/// treat it as not covered for now.
 ///
 /// # When a user is read again
 ///
@@ -119,7 +123,8 @@ pub enum UserEvent {
 ///   about once a second. So does a callback that writes there.
 /// - No key of a profile is open while this waits or calls the callback, and it is open
 ///   only for a part of the entries at a time. It can still delay the unloading of a
-///   profile for a moment. Only `HKEY_USERS` itself stays open.
+///   profile for a moment. Only `HKEY_USERS` itself stays open, and once more for
+///   [`run_with_changes`](Self::run_with_changes).
 /// - Profiles are never loaded, and those that this process cannot access are only
 ///   reported.
 pub struct UserMonitor {
@@ -165,20 +170,176 @@ impl UserMonitor {
     /// finding or reading users, or with the request to report changes, are never
     /// errors here. They are in the events.
     pub fn run(self, visit: impl FnMut(UserEvent)) -> Result<(), u32> {
+        self.monitor(&mut Raw(visit))
+    }
+
+    /// Does the same as [`run`](Self::run), and also compares the passes over each user
+    /// and tells what changed. Everything is given to `visit` on the same thread. What a
+    /// pass showed comes right after its `End`, and what a discovery showed right after
+    /// its [`Discovery`](UserEvent::Discovery).
+    ///
+    /// # What a change means
+    ///
+    /// A [`UserChange`] is a difference that was seen between registrations of one SID.
+    /// It does not prove that software was installed or removed. Users are never compared
+    /// with each other, and nothing is kept after this returns.
+    ///
+    /// Names and versions are compared as for
+    /// [`MachineMonitor::run_with_changes`](super::MachineMonitor::run_with_changes).
+    /// Removals need the same two passes and a separate look at the exact key. What
+    /// differs is that a profile can be unloaded, or another one loaded under the same SID:
+    ///
+    /// - Only passes whose `end` is `Ok` are compared, and only while the user is listed in
+    ///   `HKEY_USERS` and accessible. The first of them is only remembered.
+    /// - If only `Uninstall` is missing at first, and no entry was ever seen, this counts as
+    ///   an empty list. Later, a missing `Uninstall` removes nothing. It only means that
+    ///   missing entries have to be confirmed from the beginning.
+    /// - Once the profile could not be reached, or may have been replaced, the next list
+    ///   starts over. Only entries that are in both lists are compared. The others are
+    ///   only counted, in [`UserGap::CoverageRestarted`].
+    /// - If `HKEY_USERS` could not be listed to the end, nothing is removed, no first list is
+    ///   remembered and no list starts over. As an exception to the above, an accessible user
+    ///   whose list is known and does not have to start over still gets additions and new
+    ///   versions, even if not seen in `HKEY_USERS`. The user is read once more after that
+    ///   works again.
+    ///
+    /// # Noticing other profiles
+    ///
+    /// This asks Windows to also report names that are added or removed directly below
+    /// `HKEY_USERS`. Such a report is only a hint. It does not say whose profile it was, so
+    /// every user starts over and is read once more, as soon as their pauses allow. A pass
+    /// during which it came is not compared.
+    ///
+    /// - Windows was seen to report profiles that are loaded, but not reliably those that
+    ///   are unloaded. A very quick replacement, or one just after the last check, can go
+    ///   unnoticed. Then, differences between two profiles can be given as changes.
+    /// - If the profile or a key above `Uninstall` disappears partway through a list, the only
+    ///   sign may be [`Stop::Changed`], as for any other change to the list. Missing entries
+    ///   then have to be confirmed from the beginning. This alone does not show that the
+    ///   profile was away, so the next list does not start over. If Windows did not report a
+    ///   quick replacement either, that list is compared with the one of the old profile.
+    /// - The profile of anyone else counts too. If profiles are loaded often, such as for
+    ///   scheduled tasks, this reads everyone more often. Additions and removals can
+    ///   then become mere counts, and removals may never be confirmed.
+    /// - Even after starting over, both versions of a change can be from different profiles
+    ///   under the same SID.
+    /// - Without this request, nothing is compared. This is [`UserGap::Unguarded`].
+    ///
+    /// # Gaps
+    ///
+    /// A [`UserGap`] tells what could not be compared. It comes once, and again only after
+    /// the problem was gone or became another.
+    ///
+    /// # When a user is read again
+    ///
+    /// This is as for [`run`](Self::run), with these additions. None of them shortens a
+    /// pause.
+    ///
+    /// - A user is read once more after a loss or a report as described above.
+    /// - A missing entry brings the next pass forward to about 60 seconds after it was first
+    ///   missed. If its removal cannot be confirmed then, it does not do so again until it
+    ///   was seen.
+    ///
+    /// # Memory
+    ///
+    /// `per_user_budget` is the most bytes to keep for one user, counted as for
+    /// [`MachineMonitor::run_with_changes`](super::MachineMonitor::run_with_changes). The
+    /// pass in progress takes at most as much again. There is no limit for all users
+    /// together. This leaves out the registration that is being read, a few small
+    /// numbers for each user and what the allocator adds.
+    ///
+    /// If what is known about a user and what a pass adds do not fit together, only this
+    /// user is forgotten, and the next list that fits starts over. Otherwise, a user is kept
+    /// until neither `ProfileList` nor `HKEY_USERS` lists them, which gives
+    /// [`UserGap::Forgotten`]. While either cannot be listed to the end, or nothing is
+    /// compared, nobody is forgotten. However long that lasts, users who are gone keep
+    /// taking memory.
+    ///
+    /// # Stopping
+    ///
+    /// This is as for [`run`](Self::run), and whether it was stopped is also checked right
+    /// before each change, each gap and each separate look at a key. After `visit` itself
+    /// stops it, no change or gap is given anymore. A stop from another thread can come
+    /// between that check and the call of `visit`, so one more can still be given.
+    ///
+    /// # Errors
+    ///
+    /// The same as for [`run`](Self::run).
+    pub fn run_with_changes(
+        self,
+        per_user_budget: usize,
+        visit: impl FnMut(UserUpdate),
+    ) -> Result<(), u32> {
+        self.monitor(&mut changes::tracker(&self.stop, per_user_budget, visit))
+    }
+
+    fn monitor(&self, visitor: &mut impl UserVisitor) -> Result<(), u32> {
         let random = RandomState::new();
         monitor_users(
             &self.stop,
             || sys::connect_users().and_then(Key::watch),
             discover_profiles,
-            |sid| fingerprint(sid, &random, || go_on(&self.stop)),
+            |sid| fingerprint(sid, &random, || go_on(self.stop.is_set())),
             |sid, visit| read_user_registrations(sid, visit),
-            visit,
+            visitor,
         )
     }
 }
 
-fn go_on(stop: &Event) -> Result<(), Stop> {
-    match stop.is_set() {
+/// Gets everything from [`monitor_users`]. Those that can fail do so only with
+/// [`Stop::Cancelled`] or [`Stop::Watch`], which end the monitor.
+trait UserVisitor {
+    fn event(&mut self, event: UserEvent);
+
+    /// Called before each discovery. Gives whether everyone has to be read again.
+    fn start(&mut self) -> bool;
+
+    /// Called after each [`UserEvent::Discovery`].
+    fn discovered(&mut self, discovery: &Discovery) -> Result<(), Stop>;
+
+    /// Called for each user who is listed, even if they are not read now. Gives whether
+    /// they have to be read again even if the hint is the same.
+    fn check(&mut self, sid: &Sid, hint: Hint) -> bool;
+
+    /// Called after each `End`, unless the monitor is about to fail.
+    fn finish(&mut self, sid: &Sid, outcome: Outcome) -> Result<Next, Stop>;
+}
+
+/// What a pass changes about when to read the user again. Nothing is ever earlier than
+/// the pause after it allows.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Next {
+    /// As soon as possible, even if the hint is the same.
+    is_soon: bool,
+    /// At the latest.
+    latest: Option<Instant>,
+}
+
+/// Only passes the events on.
+impl<F: FnMut(UserEvent)> UserVisitor for Raw<F> {
+    fn event(&mut self, event: UserEvent) {
+        (self.0)(event);
+    }
+
+    fn start(&mut self) -> bool {
+        false
+    }
+
+    fn discovered(&mut self, _: &Discovery) -> Result<(), Stop> {
+        Ok(())
+    }
+
+    fn check(&mut self, _: &Sid, _: Hint) -> bool {
+        false
+    }
+
+    fn finish(&mut self, _: &Sid, _: Outcome) -> Result<Next, Stop> {
+        Ok(Next::default())
+    }
+}
+
+fn go_on(is_stopped: Result<bool, u32>) -> Result<(), Stop> {
+    match is_stopped {
         Ok(false) => Ok(()),
         Ok(true) => Err(Stop::Cancelled),
         Err(code) => Err(Stop::Watch(code)),
@@ -193,33 +354,23 @@ fn monitor_users(
     discover: impl Fn() -> Discovery,
     token: impl Fn(&Sid) -> Result<u64, Stop>,
     read: impl Fn(&Sid, Visit) -> Outcome,
-    mut visit: impl FnMut(UserEvent),
+    visitor: &mut impl UserVisitor,
 ) -> Result<(), u32> {
     let mut users = Users::new();
     while !stop.is_set()? {
         let start = Instant::now();
         // This comes first, so that changes during the sweep lead to another one.
         let watched = watch();
-        let discovery = discover();
-        if stop.is_set()? {
-            break;
-        }
-        let candidates = discovery.candidates.clone();
         let status = watched.as_ref().map(|_| ()).map_err(|&code| code);
-        visit(UserEvent::Discovery(discovery, status));
-
-        let checked = check_users(&mut users, &candidates, Instant::now, &token, |sid| {
-            go_on(stop)?;
-            pass(
-                UserEvent::Begin(sid.clone()),
-                UserEvent::Registration,
-                |outcome| UserEvent::End(sid.clone(), outcome),
-                || stop.is_set(),
-                |visit| read(sid, visit),
-                &mut visit,
-            )
-            .map_err(Stop::Watch)
-        });
+        let checked = sweep(
+            &mut users,
+            || (discover(), status),
+            || stop.is_set(),
+            Instant::now,
+            &token,
+            &read,
+            visitor,
+        );
         let checked = match checked {
             Ok(checked) => checked,
             Err(Stop::Watch(code)) => return Err(code),
@@ -237,6 +388,46 @@ fn monitor_users(
         )?;
     }
     Ok(())
+}
+
+/// Looks for users once, then checks each and reads those that are due. Fails only if it
+/// was stopped or cannot go on, like [`check_users`].
+fn sweep(
+    users: &mut Users,
+    discover: impl FnOnce() -> (Discovery, Result<(), u32>),
+    is_stopped: impl Fn() -> Result<bool, u32>,
+    now: impl Fn() -> Instant,
+    token: impl Fn(&Sid) -> Result<u64, Stop>,
+    read: impl Fn(&Sid, Visit) -> Outcome,
+    visitor: &mut impl UserVisitor,
+) -> Result<Checked, Stop> {
+    if visitor.start() {
+        for user in users.values_mut() {
+            user.hint = None;
+        }
+    }
+    let (discovery, status) = discover();
+    go_on(is_stopped())?;
+    let found = Discovery {
+        candidates: discovery.candidates.clone(),
+        ..discovery
+    };
+    visitor.event(UserEvent::Discovery(discovery, status));
+    visitor.discovered(&found)?;
+
+    let read = |sid: &Sid, visitor: &mut _| {
+        go_on(is_stopped())?;
+        pass(
+            UserEvent::Begin(sid.clone()),
+            UserEvent::Registration,
+            |outcome| UserEvent::End(sid.clone(), outcome),
+            &is_stopped,
+            |visit| read(sid, visit),
+            &mut |event| UserVisitor::event(visitor, event),
+        )
+        .map_err(Stop::Watch)
+    };
+    check_users(users, &found.candidates, now, token, read, visitor)
 }
 
 /// What is known about a user without reading the registrations. If it differs, they
@@ -277,6 +468,16 @@ impl User {
             self.due
         } else {
             self.earliest
+        }
+    }
+
+    /// Call this only after [`finish`](Self::finish).
+    fn hurry(&mut self, next: Next) {
+        if next.is_soon {
+            self.hint = None;
+        }
+        if let Some(latest) = next.latest {
+            self.due = self.due.min(latest.max(self.earliest));
         }
     }
 
@@ -325,14 +526,15 @@ struct Checked {
 }
 
 /// Checks every candidate once and reads those that are due. `token` is
-/// [`fingerprint`], and `read` gives one pass. Fails only if one of them gives
-/// [`Stop::Cancelled`] or [`Stop::Watch`] as its error, which end the monitor.
-fn check_users(
+/// [`fingerprint`], and `read` gives one pass. Fails only if one of them or `visitor`
+/// gives [`Stop::Cancelled`] or [`Stop::Watch`] as its error, which end the monitor.
+fn check_users<V: UserVisitor>(
     users: &mut Users,
     candidates: &[Candidate],
     now: impl Fn() -> Instant,
     token: impl Fn(&Sid) -> Result<u64, Stop>,
-    mut read: impl FnMut(&Sid) -> Result<Outcome, Stop>,
+    mut read: impl FnMut(&Sid, &mut V) -> Result<Outcome, Stop>,
+    visitor: &mut V,
 ) -> Result<Checked, Stop> {
     let mut checked = Checked {
         reading: Duration::ZERO,
@@ -352,12 +554,17 @@ fn check_users(
         };
         let start = now();
         let mut user = unlisted.remove(sid).unwrap_or_else(|| User::new(start));
+        if visitor.check(sid, hint) {
+            user.hint = None;
+        }
         if user.due_with(hint) <= start {
-            let outcome = read(sid)?;
+            let outcome = read(sid, visitor)?;
+            let next = visitor.finish(sid, outcome)?;
             let end = now();
             let work = end - start;
             checked.reading += work;
             user.finish(end, work, hint, outcome);
+            user.hurry(next);
         }
         // A change that has to wait is not stored. Only what is there then counts.
         let due = user.due_with(hint);

@@ -12,7 +12,8 @@ use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, ERROR_KEY_DELETED};
 use windows_sys::Win32::System::Registry::REG_SZ;
 
 use super::{
-    Hint, NextSweep, User, UserEvent, UserMonitor, Users, check_users, go_on, monitor_users, pause,
+    Hint, NextSweep, Raw, User, UserEvent, UserMonitor, Users, check_users, go_on, monitor_users,
+    pause,
 };
 use crate::monitor::Visit;
 use crate::sys::fixture::{Fixture, handle_count, random_name};
@@ -189,11 +190,12 @@ impl World {
             &candidates,
             || self.now.get(),
             |sid| self.listed[sid].0,
-            |sid| {
+            |sid, _| {
                 read.push(sid.clone());
                 self.now.set(self.now.get() + self.work);
                 Ok(self.listed[sid].1)
             },
+            &mut Raw(|_| {}),
         )
         .expect("nothing stops this");
         assert_eq!(checked.reading, self.work * read.len() as u32);
@@ -317,7 +319,8 @@ fn stopping_or_failing_during_a_check_reads_nobody_else() {
                 checks.set(checks.get() + 1);
                 Err(stop)
             },
-            |_| unreachable!(),
+            |_, _| unreachable!(),
+            &mut Raw(|_| {}),
         );
         assert_eq!((result.err(), checks.get()), (Some(stop), 1));
     }
@@ -384,9 +387,9 @@ fn stopping_from_any_event_starts_no_other_pass() {
             // Users are read even if changes cannot be noticed.
             || Err(ERROR_ACCESS_DENIED),
             discovery,
-            |_| go_on(stop).map(|()| 0),
+            |_| go_on(stop.is_set()).map(|()| 0),
             read_one,
-            |event| {
+            &mut Raw(|event| {
                 let kind = match event {
                     UserEvent::Discovery(found, watch) => {
                         assert_eq!(watch, Err(ERROR_ACCESS_DENIED));
@@ -420,7 +423,7 @@ fn stopping_from_any_event_starts_no_other_pass() {
                     stop.set().expect("stop");
                 }
                 events.push(kind);
-            },
+            }),
         );
         assert_eq!((result, events.into_inner().as_str()), (Ok(()), expected));
     }
@@ -439,11 +442,11 @@ fn another_thread_can_stop_an_idle_monitor() {
             discovery,
             |_| Ok(0),
             read_one,
-            |event| match event {
+            &mut Raw(|event| match event {
                 UserEvent::Discovery(_, watch) => assert_eq!(watch, Ok(())),
                 UserEvent::End(..) => send_end.send(()).expect("test is running"),
                 _ => {}
-            },
+            }),
         );
         // Fails only if the test is over.
         let _ = send_result.send(returned);
@@ -460,9 +463,14 @@ fn another_thread_can_stop_an_idle_monitor() {
 #[test]
 fn the_list_of_users_is_watched_with_a_handle_of_its_own() {
     let before = handle_count();
-    for _ in 0..500 {
+    for round in 0..500 {
         let key = sys::connect_users().expect("open HKEY_USERS");
-        drop(key.watch().expect("watch HKEY_USERS"));
+        let watched = if round % 2 == 0 {
+            key.watch()
+        } else {
+            key.watch_names()
+        };
+        drop(watched.expect("watch HKEY_USERS"));
     }
     let after = handle_count();
     assert!(after < before + 250, "{before} handles became {after}");
@@ -500,7 +508,7 @@ fn real_keys_that_change_during_a_discovery_cause_another_one_soon() {
         },
         |_| unreachable!(),
         |_, _| unreachable!(),
-        |_| {},
+        &mut Raw(|_| {}),
     );
     let elapsed = start.elapsed();
     assert_eq!((result, discoveries.get()), (Ok(()), 2));

@@ -22,9 +22,9 @@ use windows_sys::Win32::System::LibraryLoader::{
 use windows_sys::Win32::System::Registry::{
     HKEY, HKEY_LOCAL_MACHINE, HKEY_USERS, KEY_ENUMERATE_SUB_KEYS, KEY_NOTIFY, KEY_QUERY_VALUE,
     KEY_WOW64_32KEY, KEY_WOW64_64KEY, REG_LINK, REG_NOTIFY_CHANGE_LAST_SET, REG_NOTIFY_CHANGE_NAME,
-    REG_NOTIFY_CHANGE_SECURITY, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS, RegCloseKey,
-    RegConnectRegistryW, RegEnumKeyExW, RegNotifyChangeKeyValue, RegOpenKeyExW, RegQueryInfoKeyW,
-    RegQueryValueExW,
+    REG_NOTIFY_CHANGE_SECURITY, REG_NOTIFY_FILTER, REG_OPTION_OPEN_LINK, REG_SAM_FLAGS,
+    RegCloseKey, RegConnectRegistryW, RegEnumKeyExW, RegNotifyChangeKeyValue, RegOpenKeyExW,
+    RegQueryInfoKeyW, RegQueryValueExW,
 };
 use windows_sys::Win32::System::Threading::{
     CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
@@ -214,16 +214,28 @@ impl Key {
         }
     }
 
-    /// Starts noticing changes to this key and everything below it. Windows ties
-    /// this to the calling thread, and `Watched` cannot leave it.
+    /// Starts noticing changes to this key and everything below it.
     pub fn watch(self) -> Result<Watched, u32> {
-        let event = Event::new()?;
         let changes =
             REG_NOTIFY_CHANGE_NAME | REG_NOTIFY_CHANGE_LAST_SET | REG_NOTIFY_CHANGE_SECURITY;
+        self.notice(true, changes)
+    }
+
+    /// Starts noticing direct subkeys that are added or removed, and nothing else. In
+    /// `HKEY_USERS`, Windows was seen to report a profile that is loaded, but not always
+    /// one that is unloaded.
+    pub fn watch_names(self) -> Result<Watched, u32> {
+        self.notice(false, REG_NOTIFY_CHANGE_NAME)
+    }
+
+    /// Windows ties this to the calling thread, and `Watched` cannot leave it.
+    fn notice(self, is_deep: bool, changes: REG_NOTIFY_FILTER) -> Result<Watched, u32> {
+        let event = Event::new()?;
         // SAFETY: the key and the event are open. `Watched` closes the key, which
         // ends the notification, before the event.
-        let code =
-            unsafe { RegNotifyChangeKeyValue(self.0, 1, changes, event.0.as_raw_handle(), 1) };
+        let code = unsafe {
+            RegNotifyChangeKeyValue(self.0, is_deep.into(), changes, event.0.as_raw_handle(), 1)
+        };
         match code {
             ERROR_SUCCESS => Ok(Watched { key: self, event }),
             code => Err(code),
@@ -305,7 +317,7 @@ impl Event {
     }
 }
 
-/// A key whose first change since [`Key::watch`] sets an event.
+/// A key whose first change since [`Key::watch`] or [`Key::watch_names`] sets an event.
 pub struct Watched {
     // Fields are dropped in this order.
     pub key: Key,

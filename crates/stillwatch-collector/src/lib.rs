@@ -15,7 +15,8 @@
 //! [`read_user_registrations`] reads the same key of one user, which both views
 //! share. [`discover_profiles`] finds the users to call it for. Both have more
 //! limits of their own. [`UserMonitor`] does both again and again until it is
-//! stopped, and reads a user when something seems to have changed.
+//! stopped, and reads a user when something seems to have changed. On request it also
+//! tells what changed between the passes over each user.
 //!
 //! [`msi`] asks Windows Installer instead of reading these keys. It is separate, has
 //! its own types and limits, and is never compared with them here. [`MsiMonitor`]
@@ -59,7 +60,8 @@ use sys::{Found, Key};
 
 pub use monitor::{
     ChangeKind, Direction, GapKind, MachineChange, MachineEvent, MachineGap, MachineMonitor,
-    MachineUpdate, MsiEvent, MsiMonitor, StopHandle, UserEvent, UserMonitor,
+    MachineUpdate, MsiEvent, MsiMonitor, StopHandle, UserChange, UserEvent, UserGap, UserMonitor,
+    UserUpdate,
 };
 pub use profiles::{Candidate, Discovery, ListFailure, Sid, Source, discover_profiles};
 pub use users::read_user_registrations;

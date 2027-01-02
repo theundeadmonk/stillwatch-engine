@@ -11,7 +11,7 @@ use crate::{ANCESTORS, Outcome, Registration, Stop, UNINSTALL, View, open_watche
 
 pub use changes::{ChangeKind, Direction, GapKind, MachineChange, MachineGap, MachineUpdate};
 pub use products::{MsiEvent, MsiMonitor};
-pub use users::{UserEvent, UserMonitor};
+pub use users::{UserChange, UserEvent, UserGap, UserMonitor, UserUpdate};
 
 mod changes;
 mod products;

@@ -254,11 +254,10 @@ impl MsiMonitor {
     ///
     /// The same as for [`run`](Self::run).
     pub fn run_with_changes(self, budget: usize, visit: impl FnMut(MsiUpdate)) -> Result<(), u32> {
-        let stop = Arc::clone(&self.stop);
-        self.monitor(&mut changes::tracker(&stop, budget, visit))
+        self.monitor(&mut changes::tracker(&self.stop, budget, visit))
     }
 
-    fn monitor(self, visitor: &mut impl Visitor) -> Result<(), u32> {
+    fn monitor(&self, visitor: &mut impl Visitor) -> Result<(), u32> {
         monitor_products(
             &self.stop,
             Subscription::open,

@@ -546,11 +546,12 @@ impl<S: System, V: FnMut(MachineUpdate)> Tracker<S, V> {
         mut pass: Pass,
         end: Result<(), Stop>,
     ) -> Result<Option<Instant>, Halt> {
-        // The last callback may have stopped it.
+        // The last callback may have stopped it. Then nothing needs to be sorted.
         self.go_on()?;
         let system = &self.system;
         let compare = |first: &[u16], second: &[u16]| system.compare(first, second);
-        let known = &mut self.known[usize::from(view == View::Bits32)];
+        let index = usize::from(view == View::Bits32);
+        let known = &mut self.known[index];
         // An empty name or a full budget also comes from an entry.
         known.had_entries |= pass
             .listed
@@ -625,7 +626,7 @@ impl<S: System, V: FnMut(MachineUpdate)> Tracker<S, V> {
             .filter(|row| !row.is_unconfirmed)
             .filter_map(|row| row.missed_at)
             .min();
-        self.known[usize::from(view == View::Bits32)].rows = Some(rows);
+        self.known[index].rows = Some(rows);
         Ok(first_missed.map(|missed_at| missed_at + RECHECK))
     }
 
@@ -680,12 +681,11 @@ impl<S: System, V: FnMut(MachineUpdate)> Tracker<S, V> {
             return Ok(Some(row));
         }
         let presence = if sys::can_open(&row.name) {
+            self.go_on()?;
             self.system.look_up(view, &row.name)
         } else {
             Presence::Unknown
         };
-        // It can be slow. This is also the check before the next one.
-        self.go_on()?;
         match presence {
             Presence::Missing => {
                 self.give_change(view, row.name.into_vec(), ChangeKind::Removed)?;
@@ -709,19 +709,24 @@ impl<S: System, V: FnMut(MachineUpdate)> Tracker<S, V> {
         key_name: Vec<u16>,
         kind: ChangeKind,
     ) -> Result<(), Halt> {
+        self.go_on()?;
         (self.visit)(MachineUpdate::Change(MachineChange {
             view,
             key_name,
             kind,
         }));
-        self.go_on()
+        Ok(())
     }
 
     fn give_gap(&mut self, view: View, kind: GapKind) -> Result<(), Halt> {
+        self.go_on()?;
         (self.visit)(MachineUpdate::Gap(MachineGap { view, kind }));
-        self.go_on()
+        Ok(())
     }
 
+    /// Asked right before each change, gap and look at a key. This also covers a stop
+    /// during the one before, or while sorting and matching. After the last of them, the
+    /// monitor asks before it goes on.
     fn go_on(&self) -> Result<(), Halt> {
         match self.system.is_stopped() {
             Ok(false) => Ok(()),

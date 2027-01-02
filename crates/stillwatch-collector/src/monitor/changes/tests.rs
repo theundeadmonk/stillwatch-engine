@@ -47,6 +47,8 @@ struct Fake {
     stop: Cell<Result<bool, u32>>,
     /// Set once this many updates were given or keys were looked up.
     stop_after: Cell<Option<(usize, Result<bool, u32>)>>,
+    /// The next comparison stops it, like another thread could.
+    stops_in_compare: Cell<bool>,
     compare: Cell<Comparison>,
     presence: Cell<Presence>,
     looked_up: RefCell<Vec<String>>,
@@ -61,6 +63,7 @@ impl Fake {
             now: Cell::new(0),
             stop: Cell::new(Ok(false)),
             stop_after: Cell::new(None),
+            stops_in_compare: Cell::new(false),
             compare: Cell::new(compare_names),
             presence: Cell::new(Presence::Missing),
             looked_up: RefCell::default(),
@@ -104,6 +107,9 @@ impl System for &Fake {
     }
 
     fn compare(&self, first: &[u16], second: &[u16]) -> Option<Ordering> {
+        if self.stops_in_compare.get() {
+            self.stop.set(Ok(true));
+        }
         (self.compare.get())(first, second)
     }
 
@@ -774,6 +780,31 @@ fn nothing_is_given_or_looked_up_once_stopped() {
             assert_eq!(fake.given.take(), given, "{count}");
             assert_eq!(fake.looked_up().len(), looks.len(), "{count}");
         }
+    }
+}
+
+#[test]
+fn a_stop_while_sorting_or_matching_is_noticed_before_anything_is_given() {
+    let long = "1".repeat(513);
+    // What would come first is a change, two kinds of gaps and a look at a key. Sorting a
+    // single entry needs no comparison, so only matching it can stop.
+    for list in [
+        &[("a", "2")][..],
+        &[("a", long.as_str())],
+        &[("a", "1"), ("A", "1")],
+        &[("a", "1")],
+    ] {
+        let fake = Fake::new();
+        let mut tracker = fake.tracker(PLENTY);
+        let known = [("a", "1"), ("b", "")];
+        pass(&fake, &mut tracker, (0, 0), COMPLETE, &known);
+        pass(&fake, &mut tracker, (10, 10), COMPLETE, &known[..1]);
+
+        fake.stops_in_compare.set(true);
+        let seen = pass(&fake, &mut tracker, (70, 70), COMPLETE, list);
+        assert_eq!(seen, only(&[]), "{list:?}");
+        assert_eq!(fake.looked_up(), [""; 0], "{list:?}");
+        assert_eq!(fake.stop.get(), Ok(true), "{list:?}");
     }
 }
 

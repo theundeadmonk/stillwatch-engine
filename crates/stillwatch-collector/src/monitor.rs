@@ -225,10 +225,17 @@ impl MachineMonitor {
     /// about that view is forgotten, which gives [`GapKind::Budget`], and the next list
     /// that fits starts over. All registrations are still given.
     ///
+    /// # Stopping
+    ///
+    /// This is as for [`run`](Self::run), and whether it was stopped is also checked right
+    /// before each change, each gap and each separate look at a key. After `visit` itself
+    /// stops it, no change or gap is given anymore. A stop from another thread can come
+    /// between that check and the call of `visit`, so one more can still be given. Sorting
+    /// and matching a list is not interrupted.
+    ///
     /// # Errors
     ///
-    /// The same as for [`run`](Self::run). Once stopped, no further change or gap is
-    /// given.
+    /// The same as for [`run`](Self::run).
     pub fn run_with_changes(
         self,
         budget: usize,

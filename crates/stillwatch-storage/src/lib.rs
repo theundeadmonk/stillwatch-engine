@@ -111,11 +111,11 @@
 //! save.
 //!
 //! Recovery lets SQLite undo an interrupted save only if the journal looks exactly
-//! like one from a [`MachinePass`] and the database still has its
-//! original length. If SQLite had not finished writing the journal, it had not
-//! touched the database, so the journal is emptied once the database has passed
-//! every check. Recovery always looks for damage in the whole database, in a new
-//! read-only connection, then checks both files again.
+//! like one from a [`MachinePass`] and the database still has its original length.
+//! If SQLite had not finished writing the journal, it had not touched the database,
+//! so the journal is emptied once the database has passed every check. Recovery
+//! always looks for damage in the whole database, in a new read-only connection,
+//! then checks both files again.
 //!
 //! # Concurrency
 //!

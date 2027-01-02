@@ -42,9 +42,9 @@ commits it and closes the database without an error, and the journal is empty
 afterwards.
 
 A failed or interrupted save can leave data in the journal. Everything but
-recovery then refuses the database. A separate recovery call lets SQLite undo such a save,
-or empties a journal that SQLite had not finished writing. It only accepts a
-journal exactly like those this save leaves, and a database whose length did not
+recovery then refuses the database. A separate recovery call lets SQLite undo such
+a save, or empties a journal that SQLite had not finished writing. It only accepts
+a journal exactly like those this save leaves, and a database whose length did not
 change. Anything else is refused and left as it was. Recovery always looks for
 damage in the whole database before it succeeds. If it fails, the database must
 not be used until it succeeds, even if verification does.
@@ -602,10 +602,10 @@ only the generated name. It starts them itself, as the ignored test
 that a fresh process can verify the database after the handles used to create it
 are closed. The process that created it is still running. The test also saves one
 made-up failure and refuses a stale one, then checks that beginning a pass, saving
-and recovery are refused wherever verification is. The second one stops setup just before the record is written and
-checks that nothing adopts what is left. Normal test runs also start PowerShell a
-few times, to keep a temporary journal mapped into memory during a save.
-Restarting Windows and losing power are not tested.
+and recovery are refused wherever verification is. The second one stops setup just
+before the record is written and checks that nothing adopts what is left. Normal
+test runs also start PowerShell a few times, to keep a temporary journal mapped
+into memory during a save. Restarting Windows and losing power are not tested.
 
 To check access from a standard user account, set one or both of these variables
 to `1` first. At each pause the test prints one line, then waits for a newline or

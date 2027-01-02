@@ -279,6 +279,10 @@ trait Visitor {
     /// Called after each `Discovery`.
     fn discovered(&mut self) -> Result<(), u32>;
 
+    /// Called after each `Begin`, before anything is read. If this fails, nothing is, and
+    /// the pass still gets its `End`.
+    fn began(&mut self) -> Result<(), u32>;
+
     /// Called after each `End` with how the pass ended, unless the monitor is about to fail.
     /// Gives whether another sweep soon may go better.
     fn finish(&mut self, end: Result<(), Stop>) -> Result<bool, u32>;
@@ -293,6 +297,10 @@ impl<F: FnMut(MsiEvent)> Visitor for Raw<F> {
     }
 
     fn discovered(&mut self) -> Result<(), u32> {
+        Ok(())
+    }
+
+    fn began(&mut self) -> Result<(), u32> {
         Ok(())
     }
 
@@ -345,7 +353,7 @@ fn monitor_products<W: AsRef<Event>>(
                 return Ok(());
             }
             let is_stopped = || stop.is_set();
-            let end = pass(scope, is_stopped, &read, &mut |event| visitor.event(event))?;
+            let end = pass(scope, is_stopped, &read, visitor)?;
             is_unstable |= end.is_err_and(is_worth_retrying);
             is_unstable |= visitor.finish(end)?;
         }
@@ -374,26 +382,26 @@ fn is_worth_retrying(stop: Stop) -> bool {
 }
 
 /// Gives one pass from its `Begin` to its `End`, and how it ended. Fails only if
-/// `is_stopped` does, and then after the `End`.
+/// `is_stopped` or [`Visitor::began`] does, and then after the `End`.
 fn pass(
     scope: Scope,
     is_stopped: impl Fn() -> Result<bool, u32>,
     read: impl FnOnce(&Scope, Visit) -> Outcome,
-    visit: &mut impl FnMut(MsiEvent),
+    visitor: &mut impl Visitor,
 ) -> Result<Result<(), Stop>, u32> {
-    visit(MsiEvent::Begin(scope.clone()));
+    visitor.event(MsiEvent::Begin(scope.clone()));
     let mut outcome = Outcome {
         end: Ok(()),
         has_gaps: false,
     };
     // The last answer. Nothing more is asked or read after any other than this.
     let go_on = Ok(false);
-    let mut stopped = is_stopped();
+    let mut stopped = visitor.began().and_then(|()| is_stopped());
     if stopped == go_on {
         outcome = read(&scope, &mut |product| {
             stopped = is_stopped();
             if stopped == go_on {
-                visit(MsiEvent::Product(product));
+                visitor.event(MsiEvent::Product(product));
                 stopped = is_stopped();
             }
             if stopped == go_on {
@@ -411,6 +419,6 @@ fn pass(
         outcome.end = Err(Stop::Cancelled);
     }
     let end = outcome.end;
-    visit(MsiEvent::End(scope, outcome));
+    visitor.event(MsiEvent::End(scope, outcome));
     stopped.map(|_| end)
 }

@@ -456,19 +456,20 @@ processor types are not tested.
 
 Normal test runs use made-up answers and read a few keys that every Windows
 system has. They never read the real registrations or list profiles. They load the
-library of Windows Installer but never ask it about products or its service. One test asks Windows to
-report new events of Windows Installer in the Application log, but never looks at what
-one says or writes there.
+library of Windows Installer but never ask it about products or its service. One test
+asks Windows to report new events of Windows Installer in the Application log, but never
+looks at what one says or writes there.
 
-Four ignored tests need an elevated terminal. Each creates temporary keys in
+Five ignored tests need an elevated terminal. Each creates temporary keys in
 `HKLM\SOFTWARE`, named `sw5b-` plus 16 random hex digits, and removes them after use.
 Three use both views. One of these checks that removals are noticed, which takes more
-than a minute. The fourth uses only the 64-bit view, to check that a change while
-looking for users is noticed. It never lists or opens a profile. If a test is killed,
-restarting Windows discards the temporary keys.
+than a minute. The other two use only the 64-bit view. They check that a change while
+looking for users is noticed, and that a watch for names reports a new key but not a
+changed value. Neither lists or opens a profile. If a test is killed, restarting
+Windows discards the temporary keys.
 
 ```powershell
-cargo test --locked -p stillwatch-collector real_keys -- --ignored
+cargo test --locked -p stillwatch-collector --lib -- --ignored --test-threads=1
 ```
 
 ### Testing the writer service

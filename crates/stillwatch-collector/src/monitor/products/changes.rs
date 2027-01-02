@@ -269,7 +269,7 @@ struct Pass {
     began: Instant,
     ended: Instant,
     /// Whether Windows Installer was quiet just before. Without that, nothing is kept.
-    before: Result<Result<(), MsiDeferral>, Halt>,
+    before: Result<(), MsiDeferral>,
     cost: usize,
     /// `None` once it does not fit the budget.
     listed: Option<Vec<Listed>>,
@@ -277,7 +277,7 @@ struct Pass {
 
 impl Pass {
     fn add(&mut self, product: &Product, budget: usize) {
-        let (Ok(Ok(())), Some(listed)) = (&self.before, &mut self.listed) else {
+        let (Ok(()), Some(listed)) = (&self.before, &mut self.listed) else {
             return;
         };
         let state = product.state();
@@ -382,7 +382,7 @@ impl<S: System, V: FnMut(MsiUpdate)> Visitor for Tracker<S, V> {
                     scope: scope.clone(),
                     began: now,
                     ended: now,
-                    before: Ok(Ok(())),
+                    before: Ok(()),
                     cost: LIST_COST,
                     listed: (LIST_COST <= self.budget).then(Vec::new),
                 });
@@ -398,19 +398,20 @@ impl<S: System, V: FnMut(MsiUpdate)> Visitor for Tracker<S, V> {
                 }
             }
         }
-        let is_begin = matches!(event, MsiEvent::Begin(_));
         (self.visit)(MsiUpdate::Raw(event));
-        // This comes last, so that nothing but the products is read after it.
-        if is_begin {
-            let before = self.status();
-            if let Some(pass) = &mut self.pass {
-                pass.before = before;
-            }
-        }
     }
 
     fn discovered(&mut self) -> Result<(), u32> {
         unless_stopped(self.use_discovery())
+    }
+
+    fn began(&mut self) -> Result<(), u32> {
+        let result = self.status().map(|before| {
+            if let Some(pass) = &mut self.pass {
+                pass.before = before;
+            }
+        });
+        unless_stopped(result)
     }
 
     fn finish(&mut self, end: Result<(), Stop>) -> Result<bool, u32> {
@@ -506,7 +507,7 @@ impl<S: System, V: FnMut(MsiUpdate)> Tracker<S, V> {
     ) -> Result<bool, Halt> {
         // The last callback may have stopped it.
         self.go_on()?;
-        if let Err(reason) = pass.before? {
+        if let Err(reason) = pass.before {
             return self.defer(known, reason);
         }
         if end.is_err() {

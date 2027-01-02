@@ -116,8 +116,10 @@ struct World {
     now: Cell<u64>,
     /// How long it takes to read each scope.
     work: Cell<u64>,
+    /// How many scopes were read.
+    reads: Cell<u32>,
     stop: Event,
-    /// What checking whether to stop gives instead, if it fails.
+    /// What the next check whether to stop gives instead. Only that one fails.
     stop_failure: Cell<Option<u32>>,
     users: RefCell<BTreeMap<u32, Found>>,
     lists: Cell<[Result<(), ListFailure>; 2]>,
@@ -147,6 +149,7 @@ impl World {
             start: Instant::now(),
             now: Cell::new(0),
             work: Cell::new(0),
+            reads: Cell::new(0),
             stop: Event::new().expect("create event"),
             stop_failure: Cell::new(None),
             users: RefCell::new(users.iter().map(|&user| (user, loaded)).collect()),
@@ -229,6 +232,7 @@ impl World {
     }
 
     fn read(&self, scope: &Scope, visit: Visit) -> Outcome {
+        self.reads.set(self.reads.get() + 1);
         self.now.set(self.now.get() + self.work.get());
         let name = scope_name(scope);
         let mut end = self.ends.borrow().get(&*name).copied().map_or(Ok(()), Err);
@@ -288,7 +292,7 @@ impl System for &World {
     }
 
     fn is_stopped(&self) -> Result<bool, u32> {
-        match self.stop_failure.get() {
+        match self.stop_failure.take() {
             Some(code) => Err(code),
             None => self.stop.is_set(),
         }
@@ -1112,26 +1116,56 @@ fn stopping_at_any_step_asks_and_gives_nothing_else() {
 
 #[test]
 fn a_failed_check_ends_the_monitor_after_the_end_of_the_pass() {
-    for line in [
-        "raw found",
-        "raw begin m",
-        "raw end m",
-        "load",
-        "ask m 1 State",
+    // Where a single check fails, whether that is before the products are read, and
+    // everything that is asked and given in that sweep.
+    for (line, is_early, expected) in [
+        ("raw found", true, "raw found; raw begin m; raw end m"),
+        ("raw begin m", true, "raw found; raw begin m; raw end m"),
+        ("status", true, "raw found; raw begin m; status; raw end m"),
+        (
+            "raw end m",
+            false,
+            "raw found; raw begin m; status; raw 1; raw end m",
+        ),
+        (
+            "load",
+            false,
+            "raw found; raw begin m; status; raw 1; raw end m; status; load",
+        ),
+        (
+            "ask m 1 State",
+            false,
+            "raw found; raw begin m; status; raw 1; raw end m; status; load; ask m 1 State",
+        ),
     ] {
         let world = World::new(&[]);
-        let mut tracked = world.tracked(PLENTY);
+        let ends = RefCell::new(Vec::new());
+        let mut tracker = Tracker::new(&world, PLENTY, |update| {
+            if let MsiUpdate::Raw(MsiEvent::End(_, outcome)) = &update {
+                ends.borrow_mut().push(outcome.end);
+            }
+            world.write(describe(update));
+        });
         world.set("m", "1=1.0.0");
-        tracked.at(0);
+        world.sweep(&mut tracker, 0).expect("nothing fails");
+        ends.take();
+        world.reads.set(0);
         world.set("m", "1=2.0.0");
         let fail: Act = |world| world.stop_failure.set(Some(ERROR_INVALID_HANDLE));
         world.then.replace(Some((line, fail)));
-        let result = world.sweep(&mut tracked.visitor, 60);
+        let result = world.sweep(&mut tracker, 60);
         assert_eq!(result, Err(ERROR_INVALID_HANDLE), "{line}");
-        let lines = world.lines.take();
-        let count = |start| lines.iter().filter(|line| line.starts_with(start)).count();
-        assert_eq!(count("raw begin"), count("raw end"), "{line}");
-        assert_eq!(count("m "), 0, "{line}");
+        assert_eq!(world.lines.take().join("; "), expected, "{line}");
+        let (reads, end) = if is_early {
+            (0, Err(Stop::Cancelled))
+        } else {
+            (1, Ok(()))
+        };
+        assert_eq!(
+            (world.reads.get(), ends.take()),
+            (reads, vec![end]),
+            "{line}"
+        );
     }
 }
 

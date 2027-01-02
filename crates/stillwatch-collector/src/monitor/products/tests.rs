@@ -427,7 +427,7 @@ fn pass_with(
             }
             ended(end)
         },
-        &mut |event| {
+        &mut Raw(|event| {
             assert!(outcome.is_none(), "nothing comes after the end");
             match event {
                 MsiEvent::Begin(_) => begins += 1,
@@ -436,7 +436,7 @@ fn pass_with(
                 MsiEvent::Discovery(..) => unreachable!(),
             }
             assert_eq!(begins, 1);
-        },
+        }),
     );
     (visited, outcome.expect("every pass ends"), returned)
 }

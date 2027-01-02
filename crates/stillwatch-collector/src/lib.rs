@@ -6,10 +6,11 @@
 //! [`read_machine_registrations`] reads the direct subkeys of
 //! `HKLM\SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall` in one registry
 //! view. Call it once for each [`View`]. The two can hold different entries with
-//! the same name, so results are never merged or compared here.
+//! the same name, so their results are never merged or compared with each other.
 //!
 //! [`MachineMonitor`] reads both views and then again after changes, until it is
-//! stopped. It gives complete new passes and never says what changed.
+//! stopped. It gives complete new passes, and on request also what changed between
+//! them.
 //!
 //! [`read_user_registrations`] reads the same key of one user, which both views
 //! share. [`discover_profiles`] finds the users to call it for. Both have more
@@ -57,7 +58,8 @@ use windows_sys::Win32::Foundation::{
 use sys::{Found, Key};
 
 pub use monitor::{
-    MachineEvent, MachineMonitor, MsiEvent, MsiMonitor, StopHandle, UserEvent, UserMonitor,
+    ChangeKind, Direction, GapKind, MachineChange, MachineEvent, MachineGap, MachineMonitor,
+    MachineUpdate, MsiEvent, MsiMonitor, StopHandle, UserEvent, UserMonitor,
 };
 pub use profiles::{Candidate, Discovery, ListFailure, Sid, Source, discover_profiles};
 pub use users::read_user_registrations;

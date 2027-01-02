@@ -164,7 +164,29 @@ second. Repeated interruptions can stretch that delay to a minute. A pass with
 gaps stays responsive to changes and gets another try within about a minute.
 The monitor also refreshes a complete view every 15 minutes in case Windows
 missed a change. These times can slip during sleep or a slow read or callback.
-The monitor does not compare passes, classify installations or save a history.
+`MachineMonitor::run` does not compare passes. Neither way to run it classifies
+installations or saves a history.
+
+`MachineMonitor::run_with_changes` gives the same passes and also compares those over
+each view. It tells when an entry was added or removed and when the text of its
+`DisplayVersion` changed. These are differences between registrations, not proof that
+software was installed or removed.
+
+- The first list of each view is only remembered. Nothing is kept after the monitor
+  stops, so changes while it is not running are not noticed.
+- Names are compared without case, like Windows does, and the views never with each
+  other.
+- A version that is missing or unusable is no change. One longer than 512 UTF-16 units
+  is reported as a gap. A change says whether the numbers went up or down, if both have
+  the same form. Otherwise that is unknown.
+- An entry counts as removed once two passes at least 30 seconds apart did not list it
+  and its exact key is missing too. A missing entry brings the next pass forward to
+  about a minute after it was first missed. If its removal cannot be confirmed then,
+  that is reported as a gap, and the entry is kept and checked again in later passes.
+- A failed or interrupted pass, or a missing `Uninstall` key, never removes anything.
+- The caller sets how many bytes to keep for the names and versions of each view. If
+  they do not fit, that is reported as a gap, and the next list that fits starts over.
+  All registrations are still given.
 
 Even a complete pass has limits:
 
@@ -371,9 +393,10 @@ library of Windows Installer but never ask it about products. One test asks Wind
 report new events of Windows Installer in the Application log, but never looks at what
 one says or writes there.
 
-Three ignored tests need an elevated terminal. Each creates temporary keys in
+Four ignored tests need an elevated terminal. Each creates temporary keys in
 `HKLM\SOFTWARE`, named `sw5b-` plus 16 random hex digits, and removes them after use.
-Two use both views. The third uses only the 64-bit view, to check that a change while
+Three use both views. One of these checks that removals are noticed, which takes more
+than a minute. The fourth uses only the 64-bit view, to check that a change while
 looking for users is noticed. It never lists or opens a profile. If a test is killed,
 restarting Windows discards the temporary keys.
 

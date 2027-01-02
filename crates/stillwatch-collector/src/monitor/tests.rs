@@ -20,14 +20,14 @@ use crate::{
 };
 
 const VIEWS: [View; 2] = [View::Bits64, View::Bits32];
-const GAPS: Outcome = Outcome {
+pub const GAPS: Outcome = Outcome {
     end: Ok(()),
     has_gaps: true,
 };
 /// A key without subkeys that every Windows system has and never changes.
-const EMPTY: (&[&str], &str) = (&["SYSTEM"], "Select");
+pub const EMPTY: (&[&str], &str) = (&["SYSTEM"], "Select");
 /// Far more than anything here should take.
-const PATIENCE: Duration = Duration::from_secs(30);
+pub const PATIENCE: Duration = Duration::from_secs(30);
 
 fn ms(number: u64) -> Duration {
     Duration::from_millis(number)
@@ -387,13 +387,13 @@ fn stopped_monitors_leave_no_handles_open() {
     assert!(after < before + 250, "{before} handles became {after}");
 }
 
-fn version(text: &str) -> Vec<u8> {
+pub fn version(text: &str) -> Vec<u8> {
     let text = format!("{text}\0");
     text.encode_utf16().flat_map(u16::to_le_bytes).collect()
 }
 
 /// What an entry with only this version gives.
-fn only_version(bytes: &[u8]) -> Result<Values, KeyFailure> {
+pub fn only_version(bytes: &[u8]) -> Result<Values, KeyFailure> {
     Ok(VALUE_NAMES.map(|name| match name {
         "DisplayVersion" => data(REG_SZ, bytes),
         _ => Value::Absent,

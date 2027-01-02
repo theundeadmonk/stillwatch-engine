@@ -1,6 +1,7 @@
 //! Thin wrappers around the Windows calls. All unsafe code is here, in `installer`, in
 //! `subscription` and, for tests, in `fixture`.
 
+use std::cmp::Ordering;
 use std::ffi::CStr;
 use std::io;
 use std::mem::ManuallyDrop;
@@ -11,6 +12,9 @@ use std::time::Duration;
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_INVALID_HANDLE, ERROR_NO_MORE_ITEMS,
     ERROR_SUCCESS, FILETIME, FreeLibrary, HMODULE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+};
+use windows_sys::Win32::Globalization::{
+    CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal,
 };
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
@@ -94,9 +98,7 @@ impl Key {
         view: View,
         access: REG_SAM_FLAGS,
     ) -> Result<Self, KeyFailure> {
-        // An empty name means the parent, a NUL would end the name early, and a
-        // backslash would make it a path.
-        if name.is_empty() || name.contains(&0) || name.contains(&u16::from(b'\\')) {
+        if !can_open(name) {
             return Err(KeyFailure::InvalidName);
         }
         let name = terminated(name);
@@ -234,6 +236,38 @@ impl Drop for Key {
         // SAFETY: `self` owns this open key and closes it once. The predefined key
         // from `users` is never dropped.
         unsafe { RegCloseKey(self.0) };
+    }
+}
+
+/// Whether Windows functions can open a subkey with exactly this name.
+pub fn can_open(name: &[u16]) -> bool {
+    // An empty name means the parent, a NUL would end the name early, and a backslash
+    // would make it a path.
+    !name.is_empty() && !name.contains(&0) && !name.contains(&u16::from(b'\\'))
+}
+
+/// Compares the names of two keys without case, unit by unit and for every language the
+/// same, like Windows does when it looks for a key. They need not be valid Unicode, and a
+/// NUL is like any other unit. Gives `None` if Windows could not compare them.
+pub fn compare_names(first: &[u16], second: &[u16]) -> Option<Ordering> {
+    let first_length = i32::try_from(first.len()).ok()?;
+    let second_length = i32::try_from(second.len()).ok()?;
+    // SAFETY: both names have exactly as many readable units as given and outlive the
+    // call. Lengths that are not negative need no terminator.
+    let result = unsafe {
+        CompareStringOrdinal(
+            first.as_ptr(),
+            first_length,
+            second.as_ptr(),
+            second_length,
+            1,
+        )
+    };
+    match result {
+        CSTR_LESS_THAN => Some(Ordering::Less),
+        CSTR_EQUAL => Some(Ordering::Equal),
+        CSTR_GREATER_THAN => Some(Ordering::Greater),
+        _ => None,
     }
 }
 

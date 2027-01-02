@@ -2,6 +2,7 @@
 //! keys that every system has. The test that creates keys is ignored by default.
 
 use std::cell::Cell;
+use std::cmp::Ordering;
 use std::ops::ControlFlow::{self, Break, Continue};
 
 use windows_sys::Win32::Foundation::{
@@ -11,7 +12,7 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::System::Registry::{REG_BINARY, REG_DWORD, REG_SZ};
 
 use crate::sys::fixture::{Fixture, NO_READING, random_name};
-use crate::sys::{Found, Key, READ_VALUES, counted_name};
+use crate::sys::{Found, Key, READ_VALUES, compare_names, counted_name};
 use crate::{
     KeyFailure, MAX_VALUE_SIZE, Outcome, Registration, Scope, Stop, VALUE_NAMES, Value, Values,
     View, read_subkeys, read_value, read_values, utf16, visit_all,
@@ -297,6 +298,36 @@ fn unusable_names_are_never_looked_up() {
     assert!(counted_name(&buffer, 255).is_some_and(|name| name == [u16::from(b'x'); 255]));
     for length in [254, 256, u32::MAX] {
         assert!(counted_name(&buffer, length).is_none(), "{length}");
+    }
+}
+
+#[test]
+fn names_are_compared_like_windows_looks_up_keys() {
+    let high = |low: u16| vec![0xD801, low];
+    for (first, second, expected) in [
+        (utf16("Name"), utf16("nAME"), Ordering::Equal),
+        (utf16("É\u{44f}"), utf16("é\u{42f}"), Ordering::Equal),
+        (utf16("a"), utf16("B"), Ordering::Less),
+        (utf16("a"), utf16("ab"), Ordering::Less),
+        (utf16("É"), utf16("E"), Ordering::Greater),
+        // No language has rules of its own, and nothing is normalized.
+        (utf16("i"), utf16("İ"), Ordering::Less),
+        (utf16("ß"), utf16("ss"), Ordering::Greater),
+        (utf16("é"), utf16("e\u{301}"), Ordering::Greater),
+        // Surrogates are only units. Each of these would be the same as lossy text.
+        (vec![0xD800], vec![0xD800], Ordering::Equal),
+        (vec![0xD800], vec![0xD801], Ordering::Less),
+        (vec![0xD800], vec![0xFFFD], Ordering::Less),
+        (high(0xDC00), high(0xDC28), Ordering::Less),
+        // The length counts, not a NUL.
+        (utf16("a\0b"), utf16("A\0B"), Ordering::Equal),
+        (utf16("a\0b"), utf16("a\0c"), Ordering::Less),
+        (utf16("a"), utf16("a\0"), Ordering::Less),
+    ] {
+        let name = format!("{first:x?} {second:x?}");
+        assert_eq!(compare_names(&first, &second), Some(expected), "{name}");
+        let reverse = compare_names(&second, &first);
+        assert_eq!(reverse, Some(expected.reverse()), "{name}");
     }
 }
 

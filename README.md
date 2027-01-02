@@ -44,10 +44,18 @@ afterwards.
 A failed or interrupted save can leave data in the journal. Everything but
 recovery then refuses the database. A separate recovery call lets SQLite undo such
 a save, or empties a journal that SQLite had not finished writing. It only accepts
-a journal exactly like those this save leaves, and a database whose length did not
-change. Anything else is refused and left as it was. Recovery always looks for
-damage in the whole database before it succeeds. If it fails, the database must
-not be used until it succeeds, even if verification does.
+a journal exactly like those one transaction leaves, and a database that fits it.
+The save can have made the database larger, up to 64 MiB. Anything else is refused
+and left as it was. Recovery always looks for damage in the whole database before
+it succeeds. If it fails, the database must not be used until it succeeds, even if
+verification does.
+
+Windows cannot shorten a file while a program has it mapped into memory, so undoing
+a save can leave unused pages at the end of the database. Recovery cuts them off,
+but only once everything before them has passed every check and the journal is
+empty. It cannot tell them from anything else added to the end of the file, and the
+checksums in a journal do not prove who wrote it. Once SQLite has started to undo a
+save, or the unused pages are gone, that cannot be reversed.
 
 Nothing can tell whether an unconfirmed save lasted, so it is never counted or
 repeated. The library makes the caller start over instead:
@@ -81,9 +89,9 @@ never updated.
 
 If a check finds anything unexpected, such as a missing record, a journal with
 contents or changed permissions, the call fails and leaves everything as it was.
-Only recovery can already have undone a save or emptied the journal by then.
-Nothing is migrated, repaired, reset or deleted automatically, so these cases need
-manual attention:
+Only recovery can already have undone a save, emptied the journal or cut off unused
+pages by then. Nothing else is migrated, repaired, reset or deleted automatically,
+so these cases need manual attention:
 
 - **Failed or interrupted setup** can leave the directory, an empty, partial or
   complete database, a journal or an incomplete record. Without a usable record
@@ -605,7 +613,8 @@ made-up failure and refuses a stale one, then checks that beginning a pass, savi
 and recovery are refused wherever verification is. The second one stops setup just
 before the record is written and checks that nothing adopts what is left. Normal
 test runs also start PowerShell a few times, to keep a temporary journal mapped
-into memory during a save. Restarting Windows and losing power are not tested.
+into memory during a save, or a temporary database during recovery. Restarting
+Windows and losing power are not tested.
 
 To check access from a standard user account, set one or both of these variables
 to `1` first. At each pause the test prints one line, then waits for a newline or

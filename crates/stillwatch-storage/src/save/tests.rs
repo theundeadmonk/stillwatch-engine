@@ -4,6 +4,7 @@
 use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::env;
+use std::ffi::OsStr;
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader};
 use std::process::{Child, Command, Stdio};
@@ -89,15 +90,20 @@ impl Drop for Mapping {
     }
 }
 
-/// SQLite can no longer empty the journal, but commits without an error. Mapping
-/// a file needs unsafe code, so this leaves it to PowerShell.
-fn map(connection: &Connection) -> Box<dyn Any> {
+/// SQLite can no longer empty the journal, but commits without an error.
+pub fn map(connection: &Connection) -> Box<dyn Any> {
+    map_file(journal_path(connection))
+}
+
+/// Maps the file until the result is dropped. This needs unsafe code, so it is left
+/// to PowerShell.
+pub fn map_file(path: impl AsRef<OsStr>) -> Box<dyn Any> {
     let windows = env::var("SystemRoot").expect("find Windows");
     let powershell = format!("{windows}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
     let mut mapping = Mapping(
         Command::new(powershell)
             .args(["-NoProfile", "-NonInteractive", "-Command", MAP_SCRIPT])
-            .env("STILLWATCH_TEST_MAP", journal_path(connection))
+            .env("STILLWATCH_TEST_MAP", path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()

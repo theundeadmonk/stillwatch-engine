@@ -1,8 +1,9 @@
 //! Most tests use ordinary temporary directories, whose files cannot have the
-//! required owner and permissions. They call the shared routines with a
-//! substitute for that one check. The ignored tests use the real check.
+//! required owner and permissions. They call the shared routines with
+//! substitutes for the checks of that and of the identity. The ignored tests use
+//! the real checks.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::ffi::OsString;
 use std::os::windows::fs::{OpenOptionsExt, symlink_file};
@@ -69,6 +70,16 @@ impl Fixture {
         self.0.join(FILE_NAME)
     }
 
+    pub fn journal(&self) -> PathBuf {
+        self.0.join(JOURNAL_NAME)
+    }
+
+    /// Writes this database beside an empty journal.
+    pub fn write(&self, database: &[u8]) {
+        fs::write(self.database(), database).expect("write database");
+        fs::write(self.journal(), b"").expect("write journal");
+    }
+
     fn path(&self) -> &str {
         self.0.to_str().expect("UTF-8 fixture path")
     }
@@ -77,18 +88,22 @@ impl Fixture {
         super::create(self.path(), |_| Ok(())).map(drop)
     }
 
-    /// Opens the database for writing in the same way as creation does.
+    /// Opens the database for writing in the same way as saving does, so that
+    /// the journal stays.
     pub fn open(&self) -> Connection {
         let path = super::database_path(self.path());
-        super::open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).expect("open database")
+        let connection =
+            super::open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE).expect("open database");
+        super::save::keep_journal(&connection).expect("keep journal");
+        connection
     }
 
     pub fn verify(&self) -> Result<(), Error> {
-        super::verify(self.path(), |_| Ok(()))
+        super::verify(self.path(), |_| Ok(()), |_| Ok(()))
     }
 
     pub fn save(&self, failure: EnumerationFailure) -> Result<i64, SaveError> {
-        super::save::save(self.path(), |_| Ok(()), failure)
+        super::save::save(self.path(), |_| Ok(()), |_| Ok(()), failure)
     }
 
     /// Verifying and saving must both fail in this way.
@@ -147,7 +162,11 @@ fn creates_once_and_verifies() {
     assert_eq!(fixture.create(), Ok(()));
 
     let created = snapshot(&fixture.0);
-    assert_eq!(created.keys().collect::<Vec<_>>(), [FILE_NAME]);
+    assert_eq!(
+        created.keys().collect::<Vec<_>>(),
+        [FILE_NAME, JOURNAL_NAME]
+    );
+    assert!(created[&OsString::from(JOURNAL_NAME)].is_empty());
     let bytes = &created[&OsString::from(FILE_NAME)];
     assert_eq!(bytes[18..20], [1, 1], "rollback journal format");
     assert_eq!(bytes[56..60], 1_u32.to_be_bytes(), "UTF-8");
@@ -155,7 +174,7 @@ fn creates_once_and_verifies() {
     assert_eq!(bytes[68..72], *b"SWEN", "application_id");
 
     assert_eq!(fixture.verify(), Ok(()));
-    assert_eq!(fixture.create(), Err(Error::AlreadyExists));
+    assert_eq!(fixture.create(), Err(Error::SidecarPresent));
     assert_eq!(snapshot(&fixture.0), created);
 }
 
@@ -192,14 +211,17 @@ fn temporary_storage_stays_in_memory() {
 fn file_is_checked_before_contents() {
     let fixture = Fixture::new("unprotected");
     let create = |error| super::create(fixture.path(), |_| Err(error)).map(drop);
-    let verify = |error| super::verify(fixture.path(), |_| Err(error));
+    let verify = |error| super::verify(fixture.path(), |_| Err(error), |_| Ok(()));
+    let verify_journal = |error| super::verify(fixture.path(), |_| Ok(()), |_| Err(error));
 
     let unprotected = create(DirectoryError::FileNotProtected);
     assert_eq!(unprotected, Err(Error::UnprotectedFile));
     let reserved = snapshot(&fixture.0);
     assert_eq!(reserved, Files::from([(FILE_NAME.into(), Vec::new())]));
 
-    // The empty file itself would be reported as uninitialized.
+    // Without these errors, the empty file would be reported as uninitialized.
+    fs::write(fixture.journal(), b"").expect("write journal");
+    let reserved = snapshot(&fixture.0);
     let failed = DirectoryError::Windows(Some(5));
     for (error, expected) in [
         (DirectoryError::FileNotProtected, Error::UnprotectedFile),
@@ -207,33 +229,69 @@ fn file_is_checked_before_contents() {
         (failed, Error::Directory(failed)),
     ] {
         assert_eq!(verify(error), Err(expected));
+        assert_eq!(verify_journal(error), Err(expected));
     }
-    assert_eq!(snapshot(&fixture.0), reserved);
-    assert_eq!(fixture.create(), Err(Error::AlreadyExists));
     assert_eq!(fixture.verify(), Err(Error::Uninitialized));
+    assert_eq!(snapshot(&fixture.0), reserved);
 }
 
 #[test]
-fn database_is_pinned_until_the_call_ends() {
+fn journal_is_checked_before_the_contents() {
+    let fixture = Fixture::new("journal");
+    fixture.write(b"not a database");
+    fixture.assert_refused(Error::Malformed, "empty journal");
+
+    fs::remove_file(fixture.journal()).expect("remove journal");
+    let before = snapshot(&fixture.0);
+    fixture.assert_refused(Error::Absent, "missing journal");
+    assert_eq!(snapshot(&fixture.0), before);
+
+    fs::write(fixture.journal(), [0]).expect("write journal");
+    let before = snapshot(&fixture.0);
+    fixture.assert_refused(Error::SidecarPresent, "journal with one zero");
+    assert_eq!(snapshot(&fixture.0), before);
+}
+
+#[test]
+fn both_files_are_pinned_until_the_call_ends() {
     let fixture = Fixture::new("pinned");
     let other = fixture.0.join("other");
     fs::write(&other, b"other").expect("write other file");
-    let database = fixture.database();
-    let is_pinned = |_: &fs::File| {
+    let assert_pinned = |path: &Path| {
         let before = snapshot(&fixture.0);
-        assert!(fs::rename(&other, &database).is_err(), "replace");
-        assert!(fs::rename(&database, fixture.0.join("moved")).is_err());
-        assert!(fs::remove_file(&database).is_err(), "delete");
+        assert!(fs::rename(&other, path).is_err(), "replace");
+        assert!(fs::rename(path, fixture.0.join("moved")).is_err());
+        assert!(fs::remove_file(path).is_err(), "delete");
         assert_eq!(snapshot(&fixture.0), before);
+    };
+    let checks = Cell::new(0);
+    let database_is_pinned = |_: &fs::File| {
+        assert_pinned(&fixture.database());
+        Ok(())
+    };
+    let both_are_pinned = |_: &fs::File| {
+        assert_pinned(&fixture.database());
+        assert_pinned(&fixture.journal());
+        checks.set(checks.get() + 1);
         Ok(())
     };
 
-    let created = super::create(fixture.path(), is_pinned).expect("create database");
-    // The returned file still pins the name until it has been recorded.
-    is_pinned(&created).expect("check created file");
+    let created = super::create(fixture.path(), database_is_pinned).expect("create database");
+    // The returned files still pin the names until they have been recorded.
+    both_are_pinned(&created.1).expect("check created files");
     drop(created);
-    assert_eq!(super::verify(fixture.path(), is_pinned), Ok(()));
-    fs::rename(&other, &database).expect("replace after release");
+    let verified = super::verify(fixture.path(), database_is_pinned, both_are_pinned);
+    assert_eq!(verified, Ok(()));
+    let path = fixture.path();
+    checks.set(0);
+    let saved = super::save::save(path, database_is_pinned, both_are_pinned, FIRST_FAILURE);
+    assert_eq!(saved, Ok(1));
+    assert_eq!(checks.get(), 2, "also after SQLite closed the database");
+
+    for path in [fixture.database(), fixture.journal()] {
+        fs::write(&other, b"other").expect("write other file");
+        fs::rename(&other, path).expect("replace after release");
+    }
 }
 
 #[test]
@@ -275,10 +333,15 @@ fn refused_files_are_unchanged() {
 
     let fixture = Fixture::new("refused");
     for (name, bytes, expected) in cases {
-        fs::write(fixture.database(), bytes).expect("write database");
+        fixture.write(bytes);
         let before = snapshot(&fixture.0);
 
         fixture.assert_refused(expected, name);
+        assert_eq!(snapshot(&fixture.0), before, "files for {name}");
+
+        // Without the journal, only the database is in the way of creation.
+        fs::remove_file(fixture.journal()).expect("remove journal");
+        let before = snapshot(&fixture.0);
         assert_eq!(
             fixture.create(),
             Err(Error::AlreadyExists),
@@ -297,15 +360,18 @@ fn sidecars_are_preserved() {
         fs::write(sidecar, b"recovery data").expect("write sidecar");
 
         // First without a database, then beside a valid one.
-        for database in [None, Some(&valid)] {
-            if let Some(bytes) = database {
-                fs::write(fixture.database(), bytes).expect("write database");
-            }
-            let before = snapshot(&fixture.0);
-            assert_eq!(fixture.create(), Err(Error::SidecarPresent));
-            fixture.assert_refused(Error::SidecarPresent, suffix);
-            assert_eq!(snapshot(&fixture.0), before, "files for {suffix}");
+        let before = snapshot(&fixture.0);
+        assert_eq!(fixture.create(), Err(Error::SidecarPresent));
+        assert_eq!(snapshot(&fixture.0), before, "only {suffix}");
+
+        fs::write(fixture.database(), &valid).expect("write database");
+        if suffix != "-journal" {
+            fs::write(fixture.journal(), b"").expect("write journal");
         }
+        let before = snapshot(&fixture.0);
+        assert_eq!(fixture.create(), Err(Error::SidecarPresent));
+        fixture.assert_refused(Error::SidecarPresent, suffix);
+        assert_eq!(snapshot(&fixture.0), before, "files for {suffix}");
     }
 }
 
@@ -320,8 +386,19 @@ fn interrupted_creation_is_preserved() {
     }
 
     assert_eq!(fixture.create(), Err(Error::SidecarPresent));
-    assert_eq!(fixture.verify(), Err(Error::SidecarPresent));
+    fixture.assert_refused(Error::SidecarPresent, "before the commit");
     assert_eq!(snapshot(&fixture.0), interrupted);
+}
+
+#[test]
+fn creation_without_its_journal_is_preserved() {
+    let fixture = Fixture::new("no-journal");
+    let complete = altered_database("no-journal-complete", "");
+    fs::write(fixture.database(), complete).expect("write database");
+    let before = snapshot(&fixture.0);
+    assert_eq!(fixture.create(), Err(Error::AlreadyExists));
+    fixture.assert_refused(Error::Absent, "before the journal");
+    assert_eq!(snapshot(&fixture.0), before);
 }
 
 #[test]
@@ -460,14 +537,18 @@ fn creates_and_reopens_a_real_database() {
     assert_eq!(fixture.create(), Ok(()));
     let interrupted = UNCOMMITTED.take();
     let valid = snapshot(directory);
-    assert_eq!(valid.keys().collect::<Vec<_>>(), [FILE_NAME]);
+    let assert_clean = |files: &Files| {
+        assert_eq!(files.keys().collect::<Vec<_>>(), [FILE_NAME, JOURNAL_NAME]);
+        assert!(files[&OsString::from(JOURNAL_NAME)].is_empty());
+    };
+    assert_clean(&valid);
     pause_after_recording(fixture.0.leaf());
     assert_eq!(fixture.verify_in_new_process(), "Ok(())");
     assert_eq!(fixture.verify(), Ok(()));
 
     assert_eq!(fixture.save(), Ok(1));
     let saved = snapshot(directory);
-    assert_eq!(saved.keys().collect::<Vec<_>>(), [FILE_NAME]);
+    assert_clean(&saved);
     assert!(saved != valid);
     assert_eq!(fixture.save(), Err(SaveError::Conflict { current: 1 }));
     assert_eq!(snapshot(directory), saved);
@@ -480,12 +561,31 @@ fn creates_and_reopens_a_real_database() {
     refused(Error::Busy, "locked directory");
     drop(lock);
 
-    for suffix in super::SIDECAR_SUFFIXES {
+    for suffix in super::WAL_SUFFIXES {
         let sidecar = directory.join(format!("{FILE_NAME}{suffix}"));
         fs::write(&sidecar, b"recovery data").expect("write sidecar");
         refused(Error::SidecarPresent, suffix);
         fs::remove_file(&sidecar).expect("remove sidecar");
     }
+
+    // The recorded journal itself, then another empty one in its place.
+    fs::write(&journal, b"recovery data").expect("fill journal");
+    refused(Error::SidecarPresent, "journal with contents");
+    fs::write(&journal, b"").expect("empty journal");
+    assert_eq!(fixture.verify(), Ok(()));
+    fs::rename(&journal, &other).expect("move journal");
+    refused(Error::Absent, "missing journal");
+    fs::write(&journal, b"").expect("replace journal");
+    refused(Error::ReplacedFile, "other empty journal");
+    fs::remove_file(&journal).expect("remove other journal");
+    symlink_file(&other, &journal).expect("create link");
+    refused(Error::UnprotectedFile, "symbolic link to the journal");
+    fs::remove_file(&journal).expect("remove link");
+    fs::rename(&other, &journal).expect("restore journal");
+    fs::hard_link(&journal, &other).expect("create hard link");
+    refused(Error::UnprotectedFile, "hard link to the journal");
+    fs::remove_file(&other).expect("remove hard link");
+    assert_eq!(fixture.verify(), Ok(()));
 
     // The original stays, so its identity cannot be reused. The identity is
     // compared before the contents, which are first valid and then not.
@@ -527,4 +627,20 @@ fn creates_and_reopens_a_real_database() {
     }
     assert!(journal.exists());
     fixture.assert_refused(DirectoryError::AlreadyExists, no_record, "interrupted");
+}
+
+#[test]
+#[ignore = "needs elevation and creates entries at the drive root"]
+fn a_real_database_without_a_record_is_refused() {
+    let fixture = ProtectedFixture::new();
+    let setup = fixture
+        .0
+        .begin_setup()
+        .expect("begin setup, which needs elevation");
+    // As if setup was interrupted just before it published the record.
+    let files = super::create(setup.path(), |file| setup.check_file(file));
+    drop(files.expect("create database"));
+    drop(setup);
+    let no_record = Error::Directory(DirectoryError::RecordAbsent);
+    fixture.assert_refused(DirectoryError::AlreadyExists, no_record, "no record");
 }

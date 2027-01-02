@@ -17,7 +17,8 @@ use crate::{
 const RECORD: Record = Record {
     volume: 0x0102_0304_0506_0708,
     directory: [0xD1; 16],
-    file: [0xF1; 16],
+    database: [0xF1; 16],
+    journal: [0xA1; 16],
 };
 
 #[test]
@@ -89,16 +90,23 @@ fn plain_files_and_hard_links_are_recognized() {
 
 #[test]
 fn record_encoding_is_exact() {
-    let mut expected = b"SWID\x01\0\0\0\x08\x07\x06\x05\x04\x03\x02\x01".to_vec();
+    let mut expected = b"SWID\x02\0\0\0\x08\x07\x06\x05\x04\x03\x02\x01".to_vec();
     expected.extend([0xD1; 16]);
     expected.extend([0xF1; 16]);
+    expected.extend([0xA1; 16]);
+    assert_eq!(expected.len(), 64);
     let bytes = RECORD.encode();
     assert_eq!(bytes[..], expected);
     assert!(Record::decode(&bytes).is_some_and(|record| record == RECORD));
 
-    for (name, at) in [("marker", 0), ("version", 4), ("version, high byte", 7)] {
+    for (name, at, value) in [
+        ("marker", 0, b's'),
+        ("earlier version", 4, 1),
+        ("newer version", 4, 3),
+        ("version, high byte", 7, 1),
+    ] {
         let mut bytes = bytes;
-        bytes[at] ^= 2;
+        bytes[at] = value;
         assert!(Record::decode(&bytes).is_none(), "{name}");
     }
 }
@@ -176,10 +184,36 @@ fn protects_a_real_directory() {
     assert_refused(&fixture, &replacement);
 }
 
+fn create_file(path: &str) -> File {
+    OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .expect("create file")
+}
+
+#[test]
+#[ignore = "needs elevation and creates entries at the drive root"]
+fn one_file_cannot_be_a_real_record() {
+    let fixture = Fixture::new(&["database"]);
+    let setup = fixture
+        .begin_setup()
+        .expect("begin setup, which needs elevation");
+    let file = create_file(&format!("{}\\database", setup.path()));
+    let same = file.try_clone().expect("duplicate handle");
+    let published = setup.publish(file, same);
+    if matches!(published, Ok(()) | Err(Error::RecordUnconfirmed)) {
+        fixture.claim_record();
+    }
+    assert_eq!(published, Err(Error::FileMismatch));
+    assert_eq!(fixture.open_recorded().err(), Some(Error::RecordAbsent));
+}
+
 #[test]
 #[ignore = "needs elevation and creates entries at the drive root and in HKLM"]
 fn publishes_a_real_record() {
-    let fixture = Fixture::new(&["database", "other"]);
+    let fixture = Fixture::new(&["database", "journal", "other"]);
     let refused = |setup, open, name| {
         assert_eq!(fixture.begin_setup().err(), Some(setup), "setup: {name}");
         assert_eq!(fixture.open_recorded().err(), Some(open), "open: {name}");
@@ -190,25 +224,28 @@ fn publishes_a_real_record() {
         .expect("begin setup, which needs elevation");
     refused(Error::AlreadyExists, Error::RecordAbsent, "during setup");
 
-    let [path, other] = ["database", "other"].map(|name| format!("{}\\{name}", setup.path()));
-    let file = OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create_new(true)
-        .open(&path)
-        .expect("create file");
-    assert_eq!(setup.check_file(&file), Ok(()));
-    let published = setup.publish(file);
+    let [path, journal, other] =
+        ["database", "journal", "other"].map(|name| format!("{}\\{name}", setup.path()));
+    let [database_file, journal_file] = [&path, &journal].map(|path| create_file(path));
+    for file in [&database_file, &journal_file] {
+        assert_eq!(setup.check_file(file), Ok(()));
+    }
+    let published = setup.publish(database_file, journal_file);
     if matches!(published, Ok(()) | Err(Error::RecordUnconfirmed)) {
         fixture.claim_record();
     }
     assert_eq!(published, Ok(()));
     let state = fixture.record_state();
 
-    let open_file = || File::open(&path).expect("open file");
+    let open = |path: &str| File::open(path).expect("open file");
     let recorded = fixture.open_recorded().expect("open by record");
     assert_eq!(recorded.path(), fixture.path());
-    assert_eq!(recorded.check_file(&open_file()), Ok(()));
+    assert_eq!(recorded.check_database(&open(&path)), Ok(()));
+    assert_eq!(recorded.check_journal(&open(&journal)), Ok(()));
+    // Both are protected, but neither can stand in for the other.
+    let swapped = Err(Error::FileMismatch);
+    assert_eq!(recorded.check_database(&open(&journal)), swapped);
+    assert_eq!(recorded.check_journal(&open(&path)), swapped);
     refused(Error::RecordExists, Error::Busy, "locked directory");
 
     // The original stays, so its identity cannot be reused. The lock would
@@ -217,10 +254,13 @@ fn publishes_a_real_record() {
     fs::rename(&path, &other).expect("move file");
     File::create_new(&path).expect("replace file");
     let recorded = fixture.open_recorded().expect("open by record again");
-    assert_eq!(recorded.check_file(&open_file()), Err(Error::FileMismatch));
+    let replaced = recorded.check_database(&open(&path));
+    assert_eq!(replaced, Err(Error::FileMismatch));
+    let unprotected = Err(Error::FileNotProtected);
     fixture.grant_users_read(Some("database"));
-    let unprotected = recorded.check_file(&open_file());
-    assert_eq!(unprotected, Err(Error::FileNotProtected));
+    assert_eq!(recorded.check_database(&open(&path)), unprotected);
+    fixture.grant_users_read(Some("journal"));
+    assert_eq!(recorded.check_journal(&open(&journal)), unprotected);
     drop(recorded);
 
     fixture.grant_users_read(None);
@@ -241,13 +281,16 @@ fn publishes_a_real_record() {
 fn refuses_unsafe_real_records() {
     let valid = RECORD.encode();
     let mut newer = valid;
-    newer[4] = 2;
+    newer[4] = 3;
+    // Version 1 ended after the database.
+    let mut earlier = valid[..48].to_vec();
+    earlier[4] = 1;
     let long = [valid.as_slice(), &[0]].concat();
     let readable = format!("{PROTECTED_KEY_SDDL}(A;;KR;;;BU)");
     let link: &[u8] = &[b'x'; 200];
 
     type Values<'a> = &'a [(&'a str, u32, &'a [u8])];
-    let cases: [(&str, &str, Values, Error); 7] = [
+    let cases: [(&str, &str, Values, Error); 8] = [
         ("empty", PROTECTED_KEY_SDDL, &[], Error::RecordIncomplete),
         (
             "wrong type",
@@ -265,6 +308,12 @@ fn refuses_unsafe_real_records() {
             "long",
             PROTECTED_KEY_SDDL,
             &[(VALUE_NAME, REG_BINARY, &long)],
+            Error::RecordInvalid,
+        ),
+        (
+            "earlier build",
+            PROTECTED_KEY_SDDL,
+            &[(VALUE_NAME, REG_BINARY, &earlier)],
             Error::RecordInvalid,
         ),
         (

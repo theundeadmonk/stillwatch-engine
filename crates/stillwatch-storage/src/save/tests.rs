@@ -1,16 +1,20 @@
 //! The failures here are made up. The databases are in ordinary temporary
 //! directories, as explained in `src/tests.rs`.
 
+use std::any::Any;
 use std::cell::{Cell, RefCell};
-use std::fs::{self, File, OpenOptions};
-use std::os::windows::fs::OpenOptionsExt;
+use std::env;
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader};
+use std::process::{Child, Command, Stdio};
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, ffi};
+use stillwatch_directory::Error as DirectoryError;
 
-use super::{EnumerationFailure, MachineSource, SaveError, check_durability, stage};
+use super::{EnumerationFailure, MachineSource, SaveError, keep_journal, save, stage};
 use crate::tests::{FIRST_FAILURE, Fixture, altered_database, snapshot};
-use crate::{Error, FILE_SHARE_READ, FILE_SHARE_WRITE, begin_writing};
+use crate::{Error, begin_writing};
 
 const TABLES: [&str; 6] = [
     "discovery",
@@ -25,24 +29,76 @@ const MACHINE_SCOPE: &str = "SELECT kind, sid, revision, confirmed, confirmed_at
     attempted, outcome, key_failure, error, has_gaps, uncertainty
     FROM scope WHERE sid = '' ORDER BY kind";
 
+/// Gets in the way of the journal at this path until the result is dropped.
+type Obstruct = fn(&str) -> Box<dyn Any>;
+
 thread_local! {
-    /// Whether this thread's next save finds its journal held open.
-    static HOLD_JOURNAL: Cell<bool> = const { Cell::new(false) };
-    static HELD_JOURNAL: RefCell<Option<File>> = const { RefCell::new(None) };
+    /// What happens to the journal of this thread's next save.
+    static OBSTRUCT: Cell<Option<Obstruct>> = const { Cell::new(None) };
+    static OBSTRUCTION: RefCell<Option<Box<dyn Any>>> = const { RefCell::new(None) };
 }
 
 /// Called by every save inside its transaction, after the change.
 pub fn before_commit(connection: &Connection) {
-    if HOLD_JOURNAL.take() {
+    if let Some(obstruct) = OBSTRUCT.take() {
+        // This writes the journal, then the changed pages of the database.
+        connection.cache_flush().expect("flush changes");
         let journal = format!("{}-journal", connection.path().expect("database path"));
-        // Without delete sharing, SQLite cannot delete the journal.
-        let held = OpenOptions::new()
-            .read(true)
-            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
-            .open(journal)
-            .expect("hold journal");
-        HELD_JOURNAL.set(Some(held));
+        OBSTRUCTION.set(Some(obstruct(&journal)));
     }
+}
+
+/// SQLite can no longer write to the journal, so the commit fails.
+fn lock(journal: &str) -> Box<dyn Any> {
+    let journal = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(journal)
+        .expect("open journal");
+    journal.lock().expect("lock journal");
+    Box::new(journal)
+}
+
+/// Windows refuses to shorten a file that any process has mapped into memory.
+const MAP_SCRIPT: &str = "
+    $ErrorActionPreference = 'Stop'
+    $file = [IO.File]::Open($env:STILLWATCH_TEST_MAP, 'Open', 'Read', 'ReadWrite')
+    $map = [IO.MemoryMappedFiles.MemoryMappedFile]::CreateFromFile($file,
+        [NullString]::Value, 0, 'Read',
+        [IO.MemoryMappedFiles.MemoryMappedFileSecurity]$null, 'None', $true)
+    $view = $map.CreateViewAccessor(0, 0, 'Read')
+    [Console]::WriteLine('MAPPED')
+    [void][Console]::ReadLine()";
+
+/// A process that keeps a file mapped until this is dropped.
+struct Mapping(Child);
+
+impl Drop for Mapping {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+/// Mapping a file needs unsafe code, so this leaves it to PowerShell.
+fn map(journal: &str) -> Box<dyn Any> {
+    let windows = env::var("SystemRoot").expect("find Windows");
+    let powershell = format!("{windows}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
+    let mut mapping = Mapping(
+        Command::new(powershell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", MAP_SCRIPT])
+            .env("STILLWATCH_TEST_MAP", journal)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()
+            .expect("start PowerShell"),
+    );
+    let mut line = String::new();
+    BufReader::new(mapping.0.stdout.take().expect("output"))
+        .read_line(&mut line)
+        .expect("wait for mapping");
+    assert_eq!(line.trim_end(), "MAPPED");
+    Box::new(mapping)
 }
 
 fn rows(connection: &Connection, sql: &str) -> Vec<Vec<Value>> {
@@ -97,7 +153,7 @@ fn first_failures_are_saved_for_each_source() {
     }
 
     assert_eq!(fixture.verify(), Ok(()));
-    assert_eq!(snapshot(&fixture.0).len(), 1, "no journal");
+    assert_eq!(fs::read(fixture.journal()).expect("read journal"), b"");
     let expected = [
         scope("machine", 1, None, (300, 1610, 1), 1),
         scope("r32", 1, None, (200, 5, 0), 1),
@@ -220,7 +276,7 @@ fn unusable_progress_is_refused_unchanged() {
                  VALUES ('r64', '', {revision}, 100, 'ok', 0, {uncertainty})"
             ),
         );
-        fs::write(fixture.database(), bytes).expect("write database");
+        fixture.write(&bytes);
         let before = snapshot(&fixture.0);
         let failure = EnumerationFailure {
             expected_revision: revision,
@@ -242,7 +298,7 @@ fn a_staged_failure_is_rolled_back_without_a_commit() {
     let transaction = begin_writing(&mut connection).expect("begin");
     assert_eq!(stage(&transaction, FIRST_FAILURE), Ok(1));
     assert_eq!(rows(&transaction, MACHINE_SCOPE).len(), 1);
-    assert_eq!(snapshot(&fixture.0).len(), 2, "journal");
+    assert!(snapshot(&fixture.0) != before, "journal");
     drop(transaction);
     connection.close().expect("close database");
 
@@ -250,41 +306,76 @@ fn a_staged_failure_is_rolled_back_without_a_commit() {
 }
 
 #[test]
-fn a_commit_that_keeps_its_journal_is_unconfirmed() {
-    let fixture = Fixture::new("save-unconfirmed");
-    fixture.create().expect("create database");
-    let before = snapshot(&fixture.0);
+fn a_save_that_leaves_its_journal_is_unconfirmed() {
+    let cases: [(&str, Obstruct, Error); 2] = [
+        ("locked", lock, Error::Sqlite(Some(ffi::SQLITE_IOERR_WRITE))),
+        // SQLite commits and closes without an error. Only the check of the
+        // journal after that notices.
+        ("mapped", map, Error::SidecarPresent),
+    ];
+    for (name, obstruct, expected) in cases {
+        let fixture = Fixture::new(&format!("save-{name}"));
+        fixture.create().expect("create database");
+        let before = snapshot(&fixture.0);
 
-    HOLD_JOURNAL.set(true);
-    let failed = Error::Sqlite(Some(ffi::SQLITE_IOERR_DELETE));
-    let unconfirmed = Err(SaveError::Unconfirmed(failed));
-    assert_eq!(fixture.save(FIRST_FAILURE), unconfirmed);
-    drop(HELD_JOURNAL.take().expect("held journal"));
+        OBSTRUCT.set(Some(obstruct));
+        let unconfirmed = Err(SaveError::Unconfirmed(expected));
+        assert_eq!(fixture.save(FIRST_FAILURE), unconfirmed, "{name}");
+        drop(OBSTRUCTION.take().expect("obstruction"));
 
-    // The database was changed, but the journal would undo that.
-    let after = snapshot(&fixture.0);
-    assert_eq!(after.len(), 2, "journal");
-    for (name, bytes) in &before {
-        assert!(after[name] != *bytes, "changed database");
+        let after = snapshot(&fixture.0);
+        assert_eq!(after.len(), before.len(), "{name}");
+        for (file, bytes) in &before {
+            assert!(after[file] != *bytes, "{name}: unchanged {file:?}");
+        }
+        fixture.assert_refused(Error::SidecarPresent, name);
+        assert_eq!(snapshot(&fixture.0), after, "{name}");
+
+        // The database was changed, but the journal undoes that.
+        let connection = Connection::open(fixture.database()).expect("open database");
+        assert!(rows(&connection, MACHINE_SCOPE).is_empty(), "{name}");
+        connection.close().expect("close database");
+        let database = fixture.database();
+        let restored = fs::read(&database).expect("read database");
+        assert!(restored == before[database.file_name().expect("name")]);
     }
-
-    let refused = Err(SaveError::NotSaved(Error::SidecarPresent));
-    assert_eq!(fixture.save(FIRST_FAILURE), refused);
-    assert_eq!(fixture.verify(), Err(Error::SidecarPresent));
-    assert_eq!(snapshot(&fixture.0), after);
 }
 
 #[test]
-fn saving_needs_a_rollback_journal_and_full_sync() {
+fn a_journal_that_fails_its_last_check_is_unconfirmed() {
+    let fixture = Fixture::new("save-check");
+    fixture.create().expect("create database");
+    let is_first = Cell::new(true);
+    let check_journal = |_: &fs::File| match is_first.replace(false) {
+        true => Ok(()),
+        false => Err(DirectoryError::FileNotProtected),
+    };
+    let path = fixture.0.to_str().expect("UTF-8 path");
+    let result = save(path, |_| Ok(()), check_journal, FIRST_FAILURE);
+    let unconfirmed = Err(SaveError::Unconfirmed(Error::UnprotectedFile));
+    assert_eq!(result, unconfirmed);
+    // It was saved this time, but the caller could not know.
+    let repeated = Err(SaveError::Conflict { current: 1 });
+    assert_eq!(fixture.save(FIRST_FAILURE), repeated);
+}
+
+#[test]
+fn saving_needs_a_kept_journal_and_full_sync() {
     let fixture = Fixture::new("save-settings");
     fixture.create().expect("create database");
-    for (setting, expected) in [
-        ("", Ok(())),
-        ("PRAGMA synchronous = NORMAL", Err(Error::Sqlite(None))),
-        ("PRAGMA journal_mode = MEMORY", Err(Error::Sqlite(None))),
+    let connection = fixture.open();
+    for (pragma, expected) in [
+        ("locking_mode", Value::from("exclusive".to_owned())),
+        ("journal_size_limit", 0.into()),
+        ("journal_mode", "truncate".to_owned().into()),
+        ("synchronous", 2.into()),
     ] {
-        let connection = fixture.open();
-        connection.execute_batch(setting).expect("change setting");
-        assert_eq!(check_durability(&connection), expected, "{setting}");
+        let actual = rows(&connection, &format!("PRAGMA main.{pragma}"));
+        assert_eq!(actual, [[expected]], "{pragma}");
     }
+
+    connection
+        .execute_batch("PRAGMA synchronous = NORMAL")
+        .expect("change setting");
+    assert_eq!(keep_journal(&connection), Err(Error::Sqlite(None)));
 }

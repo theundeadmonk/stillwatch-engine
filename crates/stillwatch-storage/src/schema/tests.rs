@@ -1,8 +1,6 @@
 //! The rows here are made up. They show what the tables can hold and what they
 //! refuse, not how anything will be saved.
 
-use std::fs;
-
 use rusqlite::{Connection, ffi};
 
 use crate::Error;
@@ -166,7 +164,7 @@ fn any_other_schema_is_refused_unchanged() {
     for (name, sql) in cases {
         let bytes = altered_database("schema-altered", &sql);
         assert!(bytes != valid, "{name} changes the file");
-        fs::write(fixture.database(), bytes).expect("write database");
+        fixture.write(&bytes);
         let before = snapshot(&fixture.0);
         fixture.assert_refused(Error::Malformed, name);
         assert_eq!(snapshot(&fixture.0), before, "files for {name}");

@@ -6,10 +6,17 @@
 //! that can be saved is that listing one machine-wide source failed.
 //!
 //! The database lives in the protected directory from `stillwatch-directory`.
-//! [`create_new`] creates both and records their identities in the registry.
-//! [`verify_existing`] and [`record_enumeration_failure`] find them through that
-//! record, so they work in a new process. No function accepts a path or an
-//! identity.
+//! [`create_new`] creates both, adds an empty rollback journal and records the
+//! identities of all three in the registry. [`verify_existing`] and
+//! [`record_enumeration_failure`] find them through that record, so they work in
+//! a new process. No function accepts a path or an identity.
+//!
+//! # The journal
+//!
+//! The journal is always the same file, `inventory.sqlite3-journal`. It belongs
+//! to the administrators, like the database, so the service can write to it but
+//! not delete it. It is empty unless a save is running or was not finished.
+//! SQLite empties it to commit, instead of deleting it as it does by default.
 //!
 //! # Caller obligations
 //!
@@ -17,7 +24,7 @@
 //! apply for the whole call: a permitted caller that is not impersonating
 //! anyone, stable drive letters, the normal machine registry and no interference
 //! from other privileged programs. The process token must not change either,
-//! because it decides who owns the files that SQLite creates.
+//! because it decides who owns the files that setup creates.
 //!
 //! Trusted, elevated setup code may use [`create_new`] and [`verify_existing`],
 //! but only during a known first installation and before the `StillwatchWriter`
@@ -38,25 +45,31 @@
 //!
 //! # Safeguards
 //!
-//! Each call locks the directory, then opens the database file, checks its type,
-//! links, volume, owner and permissions, and keeps it open while SQLite uses it.
-//! Verifying and saving also compare the directory and the open file with the
-//! record. Only then is anything read or written. The directory stays locked until
-//! SQLite and the file are closed. Temporary storage stays in memory.
+//! Each call locks the directory, then opens the database and the journal, checks
+//! their type, links, volume, owner and permissions, and keeps both open while
+//! SQLite uses them. Verifying and saving also compare the directory and the open
+//! files with the record, and require an empty journal. Only then does SQLite open
+//! anything. The directory stays locked until SQLite and the files are closed.
+//! Temporary storage stays in memory.
 //!
-//! The record is written last, after SQLite has committed and closed the
-//! database. Until then, verification reports that there is no record.
+//! Setup creates the journal once SQLite has committed and closed the new
+//! database. The record is written last. Until then, verification reports that
+//! there is no record.
 //!
 //! A save checks the contents, compares the revision and makes its change in one
-//! transaction, so nothing can come in between.
+//! transaction, so nothing can come in between. Once SQLite has closed the
+//! database, it checks the journal again, because SQLite can report success
+//! although Windows refused to empty it. The next connection would then undo the
+//! save.
 //!
 //! # Concurrency
 //!
 //! Calls never wait for the directory or overlap in it. While another call is
 //! running, verifying and saving report [`Error::Busy`], or a missing or
 //! incomplete record if that call is setup. A second setup is always refused. The
-//! record is checked first, then the directory, leftover journals, the file and
-//! its contents. Only the first problem is reported.
+//! record is checked first, then the directory, WAL and shared-memory files, the
+//! database file, the journal and the contents. Only the first problem is
+//! reported.
 //!
 //! # Limits
 //!
@@ -66,21 +79,21 @@
 //!   place, an older copy restored over the same file, or earlier or offline
 //!   tampering. It says nothing about what the service account does later.
 //! - Any other version is refused and left as it is, whether older or newer.
-//! - A failed save can leave a journal. So can losing power, even soon after a
-//!   successful save, because Windows may not have finished deleting the journal
-//!   on the disk. That save can then be lost. Every later call refuses any
-//!   journal and leaves it alone. There is no recovery yet, so no program may
-//!   save anything before there is.
+//! - A failed or interrupted save can leave data in the journal. So may losing
+//!   power, which was not tested. Every later call then refuses the database and
+//!   leaves both files alone. There is no recovery yet, so no program may save
+//!   anything before there is.
 //! - A revision only orders the saves of one source. It cannot tell a caller
 //!   that restarted whether its last, unconfirmed save was kept.
-//! - Holding the directory and file open blocks ordinary renames and deletion.
+//! - Holding the directory and files open blocks ordinary renames and deletion.
 //!   It does not block POSIX-style renames, handles that were already open,
 //!   hard links or other changes made by administrators or SYSTEM.
 //! - A failed or interrupted creation can leave the directory, an empty, partial
-//!   or complete file, a journal or a record. Nothing here migrates, resets,
-//!   repairs or deletes them. Without a usable record even a complete database
-//!   is refused, so these cases need manual attention.
-//! - Losing power soon after creation can lose the record but keep the database.
+//!   or complete database, a journal or a record. Nothing here migrates, adopts,
+//!   resets, repairs or deletes them. Without a usable record even a complete
+//!   database is refused, so these cases need manual attention. That includes
+//!   every database from a build whose record had no journal.
+//! - Losing power soon after creation can lose the record but keep the files.
 //!   System Restore, backups and disk copies can also separate or replace them.
 //!   See the [limits of `stillwatch-directory`](stillwatch_directory#limits).
 //! - If Windows is set to make individual administrators the owners of what
@@ -107,7 +120,9 @@ pub use save::{EnumerationFailure, MachineSource, SaveError, record_enumeration_
 use schema::Object;
 
 const FILE_NAME: &str = "inventory.sqlite3";
-const SIDECAR_SUFFIXES: [&str; 3] = ["-journal", "-wal", "-shm"];
+const JOURNAL_SUFFIX: &str = "-journal";
+/// Only SQLite's other journal format uses these files.
+const WAL_SUFFIXES: [&str; 2] = ["-wal", "-shm"];
 const BUSY_TIMEOUT: Duration = Duration::from_secs(1);
 
 /// "SWEN" in ASCII.
@@ -135,21 +150,20 @@ pub enum Error {
     /// The protected directory or the identity record could not be created or
     /// was refused, or a file could not be checked.
     Directory(stillwatch_directory::Error),
-    /// A journal, WAL or shared-memory file is present and was left in place.
-    /// This is checked before the database file, so it can also mean the
-    /// database is in use.
+    /// The journal is not empty, or there is a WAL or shared-memory file. When
+    /// creating, any existing journal counts. Everything was left in place.
     SidecarPresent,
-    /// A file or link already has the database's name.
+    /// A file or link already has the name of the database or its journal.
     AlreadyExists,
-    /// There is no database.
+    /// The database or its journal is missing.
     Absent,
-    /// The file is empty, as an interrupted creation can leave it.
+    /// The database file is empty, as an interrupted creation can leave it.
     Uninitialized,
-    /// The entry with the database's name is not a regular file with one name
-    /// and exactly the expected owner and permissions. If creation reports
-    /// this, it left the new file in place.
+    /// The entry with the name of the database or its journal is not a regular
+    /// file with one name and exactly the expected owner and permissions. If
+    /// creation reports this, it left the new file in place.
     UnprotectedFile,
-    /// The file is protected but is not the one that was recorded.
+    /// The database or its journal is protected but is not the recorded one.
     ReplacedFile,
     /// Another application's database, or a version, journal format or text
     /// encoding this build does not support.
@@ -170,12 +184,12 @@ impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Directory(error) => write!(f, "protected storage failure: {error}"),
-            Self::SidecarPresent => f.write_str("a database recovery file is present"),
-            Self::AlreadyExists => f.write_str("the database already exists"),
-            Self::Absent => f.write_str("the database does not exist"),
+            Self::SidecarPresent => f.write_str("the database has leftover recovery data"),
+            Self::AlreadyExists => f.write_str("the database or its journal already exists"),
+            Self::Absent => f.write_str("the database or its journal does not exist"),
             Self::Uninitialized => f.write_str("the database file is empty"),
-            Self::UnprotectedFile => f.write_str("the database file is not protected as expected"),
-            Self::ReplacedFile => f.write_str("the database file is not the recorded one"),
+            Self::UnprotectedFile => f.write_str("a database file is not protected as expected"),
+            Self::ReplacedFile => f.write_str("a database file is not the recorded one"),
             Self::Unsupported => f.write_str("the database is foreign or unsupported"),
             Self::Malformed => f.write_str("the database is malformed or has unexpected contents"),
             Self::Busy => f.write_str("the database is busy"),
@@ -188,9 +202,12 @@ impl fmt::Display for Error {
 
 impl std::error::Error for Error {}
 
+/// The answer of `stillwatch-directory` about one open file.
+type Checked = Result<(), stillwatch_directory::Error>;
+
 /// Creates the protected directory with a version 2 database whose tables are
-/// empty, then records the identity of both. Refuses to touch anything that
-/// exists.
+/// empty and an empty journal, then records the identities of all three. Refuses
+/// to touch anything that exists.
 ///
 /// The caller must meet the [caller obligations](crate#caller-obligations).
 /// After an error, whatever was created stays in place. If the error is
@@ -202,9 +219,10 @@ pub fn create_new() -> Result<(), Error> {
     set_up(begin_setup())
 }
 
-/// Checks that the recorded directory and database are the original ones, still
-/// protected, and that the database has exactly the tables of version 2, without
-/// changing anything. What the tables contain is not checked.
+/// Checks that the recorded directory, database and journal are the original ones,
+/// still protected, that the journal is empty and that the database has exactly
+/// the tables of version 2, without changing anything. What the tables contain is
+/// not checked.
 ///
 /// The caller must meet the [caller obligations](crate#caller-obligations). In
 /// particular, this is only for setup before the service is registered, and
@@ -215,9 +233,9 @@ pub fn verify_existing() -> Result<(), Error> {
 
 fn set_up(setup: Result<Setup, stillwatch_directory::Error>) -> Result<(), Error> {
     let setup = setup.map_err(directory_error)?;
-    let file = create(setup.path(), |file| setup.check_file(file))?;
-    // SQLite is closed, but the file and the directory are still held.
-    setup.publish(file).map_err(directory_error)
+    let (database, journal) = create(setup.path(), |file| setup.check_file(file))?;
+    // SQLite is closed, but the files and the directory are still held.
+    setup.publish(database, journal).map_err(directory_error)
 }
 
 /// Holds the lock until [`verify`] has closed everything.
@@ -225,39 +243,49 @@ fn verify_recorded(
     directory: Result<RecordedDirectory, stillwatch_directory::Error>,
 ) -> Result<(), Error> {
     let directory = directory.map_err(directory_error)?;
-    verify(directory.path(), |file| directory.check_file(file))
+    verify(
+        directory.path(),
+        |file| directory.check_database(file),
+        |file| directory.check_journal(file),
+    )
 }
 
-/// Gives the new file, held open since before SQLite used it.
+/// Gives the new database and its journal, each held open since it was created.
 ///
 /// `directory` must be an ordinary absolute path to a locked directory.
-fn create(
-    directory: &str,
-    check_file: impl FnOnce(&File) -> Result<(), stillwatch_directory::Error>,
-) -> Result<File, Error> {
+fn create(directory: &str, check_file: impl Fn(&File) -> Checked) -> Result<(File, File), Error> {
     let path = database_path(directory);
-    refuse_sidecars(&path)?;
+    let journal_path = format!("{path}{JOURNAL_SUFFIX}");
+    refuse_entry(&journal_path)?;
+    refuse_wal(&path)?;
     // Reserve the name here because SQLite would accept an existing file.
     // Locals drop in reverse order, so the file outlives the connection.
-    let file = open_file(&path, OpenOptions::new().write(true).create_new(true))?;
-    check_file(&file).map_err(directory_error)?;
-    if file.metadata().map_err(file_error)?.len() != 0 {
+    let database = open_file(&path, OpenOptions::new().write(true).create_new(true))?;
+    check_file(&database).map_err(directory_error)?;
+    if database.metadata().map_err(file_error)?.len() != 0 {
         return Err(Error::Malformed);
     }
 
     let mut connection = open(&path, OpenFlags::SQLITE_OPEN_READ_WRITE)?;
     let result = initialize(&mut connection);
     result.and(close(connection))?;
-    Ok(file)
+    // SQLite deleted the journal it used for this, so the name is free again.
+    let journal = open_file(
+        &journal_path,
+        OpenOptions::new().write(true).create_new(true),
+    )?;
+    check_empty_journal(&journal, check_file)?;
+    Ok((database, journal))
 }
 
 /// `directory` has the same requirements as in [`create`].
 fn verify(
     directory: &str,
-    check_file: impl FnOnce(&File) -> Result<(), stillwatch_directory::Error>,
+    check_database: impl FnOnce(&File) -> Checked,
+    check_journal: impl FnOnce(&File) -> Checked,
 ) -> Result<(), Error> {
     let access = OpenFlags::SQLITE_OPEN_READ_ONLY;
-    let (_file, mut connection) = open_existing(directory, check_file, access)?;
+    let (_files, mut connection) = open_existing(directory, check_database, check_journal, access)?;
     let result = connection
         .transaction()
         .map_err(sqlite_error)
@@ -267,40 +295,69 @@ fn verify(
     result.and(close(connection))
 }
 
-/// Checks the file before SQLite opens it. The caller must close the connection
-/// before it drops the file, which pins the name until then.
+/// The checked files that SQLite uses. Holding them pins their names.
+struct Files {
+    _database: File,
+    journal: File,
+}
+
+/// Checks both files before SQLite opens them. The caller must close the
+/// connection before it drops the files.
 ///
 /// `directory` has the same requirements as in [`create`], and `access` as in
 /// [`open`].
 fn open_existing(
     directory: &str,
-    check_file: impl FnOnce(&File) -> Result<(), stillwatch_directory::Error>,
+    check_database: impl FnOnce(&File) -> Checked,
+    check_journal: impl FnOnce(&File) -> Checked,
     access: OpenFlags,
-) -> Result<(File, Connection), Error> {
+) -> Result<(Files, Connection), Error> {
     let path = database_path(directory);
-    refuse_sidecars(&path)?;
-    let file = open_file(&path, &mut OpenOptions::new())?;
-    check_file(&file).map_err(directory_error)?;
-    check_header(&file)?;
+    refuse_wal(&path)?;
+    let database = open_file(&path, &mut OpenOptions::new())?;
+    check_database(&database).map_err(directory_error)?;
+    let journal = open_file(&format!("{path}{JOURNAL_SUFFIX}"), &mut OpenOptions::new())?;
+    check_empty_journal(&journal, check_journal)?;
+    check_header(&database)?;
     let connection = open(&path, access)?;
-    Ok((file, connection))
+    let files = Files {
+        _database: database,
+        journal,
+    };
+    Ok((files, connection))
+}
+
+/// A journal with contents can hold data needed for recovery, and SQLite may
+/// replay or remove it on open.
+fn check_empty_journal(
+    journal: &File,
+    check_journal: impl FnOnce(&File) -> Checked,
+) -> Result<(), Error> {
+    check_journal(journal).map_err(directory_error)?;
+    match journal.metadata().map_err(file_error)?.len() {
+        0 => Ok(()),
+        _ => Err(Error::SidecarPresent),
+    }
 }
 
 fn database_path(directory: &str) -> String {
     format!("{directory}\\{FILE_NAME}")
 }
 
-/// Sidecars can hold data needed for recovery, and SQLite may replay or delete
-/// them on open. Any entry counts, including a dangling link.
-fn refuse_sidecars(path: &str) -> Result<(), Error> {
-    for suffix in SIDECAR_SUFFIXES {
-        match fs::symlink_metadata(format!("{path}{suffix}")) {
-            Ok(_) => return Err(Error::SidecarPresent),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(Error::Io(error.kind())),
-        }
+/// Nothing here creates these files for the database at `path`.
+fn refuse_wal(path: &str) -> Result<(), Error> {
+    WAL_SUFFIXES
+        .iter()
+        .try_for_each(|suffix| refuse_entry(&format!("{path}{suffix}")))
+}
+
+/// Any entry counts, including a dangling link.
+fn refuse_entry(path: &str) -> Result<(), Error> {
+    match fs::symlink_metadata(path) {
+        Ok(_) => Err(Error::SidecarPresent),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(error) => Err(Error::Io(error.kind())),
     }
-    Ok(())
 }
 
 /// Opens the entry itself, even if it is a link or a directory, so that it can
@@ -345,8 +402,13 @@ fn check_header(mut file: &File) -> Result<(), Error> {
     if !length.is_multiple_of(page_size) {
         return Err(Error::Malformed);
     }
-    // The tables rely on UTF-8 to check the length of identifiers in bytes.
-    if header[56..60] != TEXT_ENCODING_UTF8 {
+    // The tables rely on UTF-8 to check the length of identifiers in bytes. The
+    // markers are checked again in the transaction, but a save makes SQLite parse
+    // the schema before that, and a foreign one should never be parsed.
+    if header[56..60] != TEXT_ENCODING_UTF8
+        || header[60..64] != USER_VERSION.to_be_bytes()
+        || header[68..72] != APPLICATION_ID.to_be_bytes()
+    {
         return Err(Error::Unsupported);
     }
     Ok(())

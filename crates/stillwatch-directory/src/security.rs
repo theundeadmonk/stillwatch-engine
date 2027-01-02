@@ -19,9 +19,9 @@ use windows_sys::Win32::System::Registry::{KEY_ALL_ACCESS, KEY_QUERY_VALUE};
 /// SYSTEM and Administrators get full control of the directory and new files.
 /// The [`WRITER`] may list the directory and add files, and may read and write
 /// new files but not delete them or change their permissions. Whoever owns a new
-/// file may also delete it, so the writer can remove its own journals. Naming the
-/// owner (`OW`) takes away the right to change permissions that Windows otherwise
-/// gives every owner.
+/// file may also delete it, so the writer can remove files that it creates itself.
+/// The database and its journal are not among them. Naming the owner (`OW`) takes
+/// away the right to change permissions that Windows otherwise gives every owner.
 pub const PROTECTED_SDDL: &str = "O:BAD:P(A;OIIO;0x110000;;;OW)(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)\
     (A;OIIO;0x12019f;;;S-1-5-80-568231547-3340448206-2455485816-1894230109-1971370167)\
     (A;;0x120083;;;S-1-5-80-568231547-3340448206-2455485816-1894230109-1971370167)";

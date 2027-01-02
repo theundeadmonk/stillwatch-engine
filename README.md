@@ -15,7 +15,8 @@ The current version contains two programs:
 An internal library can read the software registrations of the whole machine and
 of single users, find the user profiles to try and read the products that Windows
 Installer knows, once or again and again, but no program uses it yet. See
-[Reading software registrations](#reading-software-registrations).
+[Reading software registrations](#reading-software-registrations). It can also
+[monitor all of these together](#monitoring-everything-together).
 
 Two more internal libraries prepare for storing the inventory. The collector uses
 neither. The writer only uses them to verify an existing database.
@@ -436,6 +437,46 @@ installation can begin and end between two looks or pause between its parts. Any
 defers all scopes, so many in a row can delay changes for as long as they last. What changed
 before the first list that could be used, or between two passes, is never given.
 
+### Monitoring everything together
+
+`DesktopMonitor` runs the three monitors above at the same time, each on a thread of its
+own, until it is stopped. It gives exactly what their `run_with_changes` gives, to one
+callback for each:
+
+```rust
+let monitor = DesktopMonitor::new()?;
+let stop = monitor.stop_handle(); // Stops all three, from any thread.
+monitor.run_with_changes(budget, |machine| { /* ... */ }, |user| { /* ... */ }, |msi| { /* ... */ })
+```
+
+Nothing is merged. The same software can come from more than one source, and these stay
+separate observations that can disagree. The order is only kept within one source. `budget`
+applies to each machine view, each user and each scope of Windows Installer as before, and is
+no limit for all of them together.
+
+All three first ask Windows to report changes, and nothing is read before each has tried. A
+slow start of one therefore leaves no time in which another already reads but this one
+notices nothing. A request that fails is reported as in the separate monitors and holds
+nobody up. This is still no snapshot. What changed before the first list that can be compared
+is only part of that list. If Windows reports a change to either machine view before its first
+pass is over, even before anything of it was read, that pass ends early and is tried again
+after a second. This is likelier for the 32-bit view, because it is read after the 64-bit one.
+
+- All callbacks must return promptly. They are called at the same time as each other, and must
+  not wait for one another, run a monitor, read registrations or leave their thread
+  impersonating someone. **None of the three may ask Windows Installer for products or change
+  any**, because that can disturb a pass on another thread.
+- After a request to stop, callbacks can still be called until the monitor returns, such as for
+  the end of a pass. A call to Windows or a callback that takes long is not interrupted and
+  delays the return.
+- If one source cannot go on or a callback panics, all are stopped. Once every thread has
+  ended, the error is returned or the panic goes on in the caller. Nothing is restarted. If
+  Windows refused to set the event that stops them, which is not expected, the others would go
+  on until a stop handle succeeds.
+- Everything is read as the process. If the calling thread impersonates someone, or that cannot
+  be ruled out, it refuses to start. It uses no privilege and never changes the identity of a
+  thread.
+
 ## Build and test
 
 You need 64-bit Windows and stable Rust with the MSVC toolchain.
@@ -456,9 +497,10 @@ processor types are not tested.
 
 Normal test runs use made-up answers and read a few keys that every Windows
 system has. They never read the real registrations or list profiles. They load the
-library of Windows Installer but never ask it about products or its service. One test
-asks Windows to report new events of Windows Installer in the Application log, but never
-looks at what one says or writes there.
+library of Windows Installer but never ask it about products or its service. Two tests
+ask Windows to report new events of Windows Installer in the Application log, but never
+look at what one says or write there. One test briefly impersonates its own account on a
+thread of its own, which needs no special rights.
 
 Five ignored tests need an elevated terminal. Each creates temporary keys in
 `HKLM\SOFTWARE`, named `sw5b-` plus 16 random hex digits, and removes them after use.

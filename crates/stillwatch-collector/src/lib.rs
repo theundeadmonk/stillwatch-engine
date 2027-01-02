@@ -24,6 +24,10 @@
 //! Windows Installer logs something, until it is stopped. On request it also tells what
 //! changed between the passes over each scope.
 //!
+//! [`DesktopMonitor`] runs these three monitors at the same time. It only starts reading
+//! once all of them have asked Windows to report changes, and stops them together. What
+//! they find stays separate.
+//!
 //! This only reads. It never follows registry links, expands or interprets registry
 //! values, looks at the paths in them or runs any program it finds. Everything it
 //! gives is untrusted and can be private.
@@ -60,9 +64,10 @@ use windows_sys::Win32::Foundation::{
 use sys::{Found, Key};
 
 pub use monitor::{
-    ChangeKind, Direction, GapKind, MachineChange, MachineEvent, MachineGap, MachineMonitor,
-    MachineUpdate, MsiChange, MsiChangeKind, MsiDeferral, MsiEvent, MsiGap, MsiMonitor, MsiUpdate,
-    StopHandle, UserChange, UserEvent, UserGap, UserMonitor, UserUpdate,
+    ChangeKind, DesktopError, DesktopMonitor, DesktopSource, Direction, GapKind, MachineChange,
+    MachineEvent, MachineGap, MachineMonitor, MachineUpdate, MsiChange, MsiChangeKind, MsiDeferral,
+    MsiEvent, MsiGap, MsiMonitor, MsiUpdate, StopHandle, UserChange, UserEvent, UserGap,
+    UserMonitor, UserUpdate,
 };
 pub use profiles::{Candidate, Discovery, ListFailure, Sid, Source, discover_profiles};
 pub use users::read_user_registrations;

@@ -11,12 +11,16 @@ use std::time::{Duration, Instant, SystemTime};
 use windows_sys::Win32::Foundation::ERROR_INVALID_HANDLE;
 use windows_sys::Win32::System::Registry::REG_SZ;
 
-use super::{MachineEvent, MachineMonitor, Slot, StopHandle, first_due, monitor_subkeys, pass};
+use super::{
+    MachineEvent, MachineMonitor, Raw, Slot, StopHandle, ahead, first_due, monitor_subkeys,
+    monitor_views, pass,
+};
 use crate::sys::fixture::{Fixture, NO_READING, handle_count, random_name};
 use crate::sys::milliseconds;
 use crate::tests::{COMPLETE, data, stopped, values};
 use crate::{
-    KeyFailure, Outcome, Registration, Scope, Stop, VALUE_NAMES, Value, Values, View, utf16,
+    KeyFailure, Outcome, Registration, Scope, Stop, VALUE_NAMES, Value, Values, View, open_watched,
+    utf16,
 };
 
 const VIEWS: [View; 2] = [View::Bits64, View::Bits32];
@@ -361,6 +365,57 @@ fn stopping_from_any_event_starts_no_other_pass() {
         });
         assert_eq!((result, events.as_str()), (Ok(()), expected));
     }
+}
+
+#[test]
+fn what_was_asked_ahead_is_used_once() {
+    let asked = Cell::new(0);
+    let mut next = ahead(|| {
+        asked.set(asked.get() + 1);
+        // The first one fails, which is no reason to ask again.
+        if asked.get() == 1 {
+            Err(1)
+        } else {
+            Ok(asked.get())
+        }
+    });
+    assert_eq!(asked.get(), 1);
+    assert_eq!([next(), next(), next()], [Err(1), Ok(2), Ok(3)]);
+    assert_eq!(asked.get(), 3);
+}
+
+/// What was asked before the first pass over a view can have failed or noticed a change by
+/// then. Neither gives an empty list.
+#[test]
+fn a_first_pass_never_hides_what_came_before_it() {
+    let denied = Stop::Uninstall(KeyFailure::AccessDenied);
+    let monitor = MachineMonitor::new().expect("create monitor");
+    let mut ends = Vec::new();
+    let result = monitor_views(
+        &monitor.stop,
+        |view| match view {
+            View::Bits64 => Err(denied),
+            View::Bits32 => {
+                let watched = open_watched(EMPTY.0, EMPTY.1, view)?;
+                watched.as_ref().set().expect("act as if it changed");
+                Ok(watched)
+            }
+        },
+        &mut Raw(|event| {
+            if let MachineEvent::End(view, outcome) = event {
+                ends.push((view, outcome));
+                if ends.len() == 2 {
+                    monitor.stop.set().expect("stop");
+                }
+            }
+        }),
+    );
+    assert_eq!(result, Ok(()));
+    let expected = [
+        (View::Bits64, stopped(denied)),
+        (View::Bits32, stopped(Stop::Changed)),
+    ];
+    assert_eq!(ends, expected);
 }
 
 /// Other tests run at the same time and use some handles, but far fewer than this

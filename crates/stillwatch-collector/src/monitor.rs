@@ -1,6 +1,6 @@
 //! Reads registrations again whenever they change. See [`MachineMonitor`] for those of
 //! the whole machine and [`UserMonitor`] for those of users. [`MsiMonitor`] does the same
-//! for the products of Windows Installer.
+//! for the products of Windows Installer, and [`DesktopMonitor`] runs all three together.
 
 use std::ops::ControlFlow::{self, Break, Continue};
 use std::sync::Arc;
@@ -10,12 +10,14 @@ use crate::sys::{self, Event, Watched};
 use crate::{ANCESTORS, Outcome, Registration, Stop, UNINSTALL, View, open_watched, visit_watched};
 
 pub use changes::{ChangeKind, Direction, GapKind, MachineChange, MachineGap, MachineUpdate};
+pub use desktop::{DesktopError, DesktopMonitor, DesktopSource};
 pub use products::{
     MsiChange, MsiChangeKind, MsiDeferral, MsiEvent, MsiGap, MsiMonitor, MsiUpdate,
 };
 pub use users::{UserChange, UserEvent, UserGap, UserMonitor, UserUpdate};
 
 mod changes;
+mod desktop;
 mod products;
 #[cfg(test)]
 mod tests;
@@ -120,8 +122,8 @@ pub struct MachineMonitor {
     stop: Arc<Event>,
 }
 
-/// Asks one [`MachineMonitor`], [`UserMonitor`] or [`MsiMonitor`] to stop. This can be
-/// cloned and used from any thread, and from the callback.
+/// Asks one [`MachineMonitor`], [`UserMonitor`], [`MsiMonitor`] or [`DesktopMonitor`] to
+/// stop. This can be cloned and used from any thread, and from the callback.
 #[derive(Clone)]
 pub struct StopHandle {
     stop: Arc<Event>,
@@ -277,13 +279,21 @@ fn monitor_subkeys(
     leaf: &str,
     visit: impl FnMut(MachineEvent),
 ) -> Result<(), u32> {
-    monitor_views(stop, ancestors, leaf, &mut Raw(visit))
+    let open = |view| open_watched(ancestors, leaf, view);
+    monitor_views(stop, open, &mut Raw(visit))
 }
 
+/// Calls `watch` now and gives the result to the first call of what this returns, even if
+/// it failed. Every later call calls `watch` again.
+fn ahead<T>(watch: impl Fn() -> T) -> impl FnMut() -> T {
+    let mut first = Some(watch());
+    move || first.take().unwrap_or_else(&watch)
+}
+
+/// `open` is called once for each pass, right after its `Begin`.
 fn monitor_views(
     stop: &Event,
-    ancestors: &[&str],
-    leaf: &str,
+    mut open: impl FnMut(View) -> Result<Watched, Stop>,
     visitor: &mut impl Visitor,
 ) -> Result<(), u32> {
     let start = Instant::now();
@@ -308,7 +318,7 @@ fn monitor_views(
 
         slot.watched = None;
         let view = slot.view;
-        let read = |visit: Visit| match open_watched(ancestors, leaf, view) {
+        let read = |visit: Visit| match open(view) {
             Ok(watched) => {
                 let outcome = visit_watched(&watched, view, visit);
                 if outcome.end.is_ok() {

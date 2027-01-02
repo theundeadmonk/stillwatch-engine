@@ -8,7 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use super::{
-    GAP_RETRY, NextSweep, REFRESH, Raw, StopHandle, Visit, back_off, pass, pause, wait_for_sweep,
+    GAP_RETRY, NextSweep, REFRESH, Raw, StopHandle, Visit, ahead, back_off, pass, pause,
+    wait_for_sweep,
 };
 use crate::sys::{self, Event, Key, Watched};
 use crate::users::fingerprint;
@@ -170,7 +171,7 @@ impl UserMonitor {
     /// finding or reading users, or with the request to report changes, are never
     /// errors here. They are in the events.
     pub fn run(self, visit: impl FnMut(UserEvent)) -> Result<(), u32> {
-        self.monitor(&mut Raw(visit))
+        monitor(&self.stop, watch_users, &mut Raw(visit))
     }
 
     /// Does the same as [`run`](Self::run), and also compares the passes over each user
@@ -270,20 +271,44 @@ impl UserMonitor {
         per_user_budget: usize,
         visit: impl FnMut(UserUpdate),
     ) -> Result<(), u32> {
-        self.monitor(&mut changes::tracker(&self.stop, per_user_budget, visit))
+        let mut tracker = changes::tracker(&self.stop, per_user_budget, visit);
+        monitor(&self.stop, watch_users, &mut tracker)
     }
+}
 
-    fn monitor(&self, visitor: &mut impl UserVisitor) -> Result<(), u32> {
-        let random = RandomState::new();
-        monitor_users(
-            &self.stop,
-            || sys::connect_users().and_then(Key::watch),
-            discover_profiles,
-            |sid| fingerprint(sid, &random, || go_on(self.stop.is_set())),
-            |sid, visit| read_user_registrations(sid, visit),
-            visitor,
-        )
-    }
+/// Asks Windows for both kinds of reports about `HKEY_USERS` now. What this returns does the
+/// same as [`UserMonitor::run_with_changes`], but begins with these requests.
+pub(super) fn prepare(
+    stop: &Event,
+    per_user_budget: usize,
+    visit: impl FnMut(UserUpdate),
+) -> impl FnOnce() -> Result<(), u32> {
+    let watch = ahead(watch_users);
+    let mut tracker = changes::tracker(stop, per_user_budget, visit);
+    // There is nobody to read again yet. The first sweep calls this too. It then keeps what
+    // is still unset, and otherwise asks again and gives what went wrong here.
+    tracker.start();
+    move || monitor(stop, watch, &mut tracker)
+}
+
+fn watch_users() -> Result<Watched, u32> {
+    sys::connect_users().and_then(Key::watch)
+}
+
+fn monitor(
+    stop: &Event,
+    watch: impl FnMut() -> Result<Watched, u32>,
+    visitor: &mut impl UserVisitor,
+) -> Result<(), u32> {
+    let random = RandomState::new();
+    monitor_users(
+        stop,
+        watch,
+        discover_profiles,
+        |sid| fingerprint(sid, &random, || go_on(stop.is_set())),
+        |sid, visit| read_user_registrations(sid, visit),
+        visitor,
+    )
 }
 
 /// Gets everything from [`monitor_users`]. Those that can fail do so only with
@@ -350,7 +375,7 @@ fn go_on(is_stopped: Result<bool, u32>) -> Result<(), Stop> {
 /// users. See [`check_users`] for `token`.
 fn monitor_users(
     stop: &Event,
-    watch: impl Fn() -> Result<Watched, u32>,
+    mut watch: impl FnMut() -> Result<Watched, u32>,
     discover: impl Fn() -> Discovery,
     token: impl Fn(&Sid) -> Result<u64, Stop>,
     read: impl Fn(&Sid, Visit) -> Outcome,

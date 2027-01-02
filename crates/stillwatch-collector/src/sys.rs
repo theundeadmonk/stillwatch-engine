@@ -11,11 +11,12 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{
     ERROR_FILE_NOT_FOUND, ERROR_INVALID_DATA, ERROR_INVALID_HANDLE, ERROR_NO_MORE_ITEMS,
-    ERROR_SUCCESS, FILETIME, FreeLibrary, HMODULE, WAIT_OBJECT_0, WAIT_TIMEOUT,
+    ERROR_NO_TOKEN, ERROR_SUCCESS, FILETIME, FreeLibrary, HMODULE, WAIT_OBJECT_0, WAIT_TIMEOUT,
 };
 use windows_sys::Win32::Globalization::{
     CSTR_EQUAL, CSTR_GREATER_THAN, CSTR_LESS_THAN, CompareStringOrdinal,
 };
+use windows_sys::Win32::Security::TOKEN_QUERY;
 use windows_sys::Win32::System::LibraryLoader::{
     GetProcAddress, LOAD_LIBRARY_SEARCH_SYSTEM32, LoadLibraryExW,
 };
@@ -27,7 +28,8 @@ use windows_sys::Win32::System::Registry::{
     RegQueryInfoKeyW, RegQueryValueExW,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, INFINITE, SetEvent, WaitForMultipleObjects, WaitForSingleObject,
+    CreateEventW, GetCurrentThread, INFINITE, OpenThreadToken, SetEvent, WaitForMultipleObjects,
+    WaitForSingleObject,
 };
 
 use crate::{KeyFailure, View, utf16};
@@ -356,6 +358,26 @@ pub fn wait<'a>(
         index if index < WAIT_OBJECT_0 + count => Ok(()),
         _ => Err(last_error()),
     }
+}
+
+/// Whether the calling thread acts as someone else than its process. New threads never do,
+/// even if the one that starts them does. Fails if Windows does not tell, such as at the
+/// anonymous level, where nobody can open the token.
+pub fn is_impersonating() -> Result<bool, u32> {
+    let mut token = null_mut();
+    // SAFETY: the handle of the current thread is always valid, and `token` is writable.
+    // Windows checks the access as the process.
+    let is_open = unsafe { OpenThreadToken(GetCurrentThread(), TOKEN_QUERY, 1, &mut token) } != 0;
+    if !is_open {
+        return match last_error() {
+            ERROR_NO_TOKEN => Ok(false),
+            code => Err(code),
+        };
+    }
+    // SAFETY: the call succeeded, so this is a new open handle that nothing else owns and
+    // that `CloseHandle` closes.
+    drop(unsafe { OwnedHandle::from_raw_handle(token) });
+    Ok(true)
 }
 
 /// An exported function of any type. It must be cast to its real one.

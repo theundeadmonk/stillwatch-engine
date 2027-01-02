@@ -1071,6 +1071,31 @@ fn without_a_guard_nothing_is_compared_and_that_is_one_gap() {
     assert_eq!(run.at(180), "");
 }
 
+#[test]
+fn a_guard_from_before_the_first_sweep_is_used_while_it_is_unset() {
+    // How asking for it went, what it then says, how often it was asked for by the end of
+    // the sweep and what that gives.
+    for (arm, answer, arms, expected) in [
+        (Ok(()), Ok(false), 1, "end 1".to_owned()),
+        (Ok(()), Ok(true), 2, "end 1".to_owned()),
+        (Ok(()), Err(CODE), 2, format!("unguarded {CODE}; end 1")),
+        (Err(CODE), Ok(false), 2, format!("unguarded {CODE}; end 1")),
+    ] {
+        let world = World::new();
+        world.set(1, &[("a", "")]);
+        world.arm.set(arm);
+        let mut run = world.compared(PLENTY);
+        assert_eq!(run.visitor.start(), arm.is_ok());
+        world.guard.borrow().set(answer);
+        world.arm.set(Ok(()));
+        assert_eq!(run.at(0), expected);
+        assert_eq!(world.arms.get(), arms);
+        // Whatever happened before, the first list counts.
+        world.set(1, &[("a", ""), ("b", "")]);
+        assert_eq!(run.at(10), "end 1; 1 +b");
+    }
+}
+
 /// Everything that one sweep can give, and how to get there.
 fn prepare(world: &World, run: &mut Run<impl UserVisitor>, is_guarded: bool) -> Vec<&'static str> {
     world.set(1, &[("a", ""), ("b", ""), ("v", "1")]);

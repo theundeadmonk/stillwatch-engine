@@ -1,5 +1,5 @@
-//! Creates or verifies the version 2 inventory database, or saves in it that a
-//! pass failed.
+//! Creates or verifies the version 2 inventory database, saves in it that a pass
+//! failed, or recovers from such a save that was interrupted.
 //!
 //! A new database has empty tables for the current software registrations,
 //! described in `src/schema.rs`. Nothing here reads or saves any. The only thing
@@ -7,9 +7,10 @@
 //!
 //! The database lives in the protected directory from `stillwatch-directory`.
 //! [`create_new`] creates both, adds an empty rollback journal and records the
-//! identities of all three in the registry. [`verify_existing`] and
-//! [`record_enumeration_failure`] find them through that record, so they work in
-//! a new process. No function accepts a path or an identity.
+//! identities of all three in the registry. [`verify_existing`],
+//! [`record_enumeration_failure`] and [`recover_existing`] find them through that
+//! record, so they work in a new process. No function accepts a path or an
+//! identity.
 //!
 //! # The journal
 //!
@@ -17,6 +18,7 @@
 //! to the administrators, like the database, so the service can write to it but
 //! not delete it. It is empty unless a save is running or was not finished.
 //! SQLite empties it to commit, instead of deleting it as it does by default.
+//! Only [`recover_existing`] accepts a journal with contents.
 //!
 //! # Caller obligations
 //!
@@ -39,7 +41,11 @@
 //! with SQLite again, so it must not call [`verify_existing`] either. From then
 //! on only the service may call it, after checking that its own token is the
 //! restricted one it should have. `stillwatch-writer` does that. The same is
-//! always required for [`record_enumeration_failure`], which no program calls yet.
+//! always required for [`record_enumeration_failure`] and [`recover_existing`],
+//! which no program calls yet.
+//!
+//! If [`recover_existing`] fails, the caller must stop using the database until it
+//! succeeds, whatever [`verify_existing`] says.
 //!
 //! None of this is checked here.
 //!
@@ -47,9 +53,10 @@
 //!
 //! Each call locks the directory, then opens the database and the journal, checks
 //! their type, links, volume, owner and permissions, and keeps both open while
-//! SQLite uses them. Verifying and saving also compare the directory and the open
-//! files with the record, and require an empty journal. Only then does SQLite open
-//! anything. The directory stays locked until SQLite and the files are closed.
+//! SQLite uses them. All calls but setup also compare the directory and the open
+//! files with the record. Verifying and saving require an empty journal, and
+//! recovery one it recognizes. Only then does SQLite open anything. The directory
+//! stays locked until SQLite and the files are closed.
 //! Temporary storage stays in memory.
 //!
 //! Setup creates the journal once SQLite has committed and closed the new
@@ -62,29 +69,42 @@
 //! although Windows refused to empty it. The next connection would then undo the
 //! save.
 //!
+//! Recovery lets SQLite undo an interrupted save only if the journal looks exactly
+//! like one from [`record_enumeration_failure`] and the database still has its
+//! original length. If SQLite had not finished writing the journal, it had not
+//! touched the database, so the journal is emptied once the database has passed
+//! every check. Recovery always looks for damage in the whole database, in a new
+//! read-only connection, then checks both files again.
+//!
 //! # Concurrency
 //!
 //! Calls never wait for the directory or overlap in it. While another call is
-//! running, verifying and saving report [`Error::Busy`], or a missing or
+//! running, all calls but setup report [`Error::Busy`], or a missing or
 //! incomplete record if that call is setup. A second setup is always refused. The
 //! record is checked first, then the directory, WAL and shared-memory files, the
-//! database file, the journal and the contents. Only the first problem is
-//! reported.
+//! database file, the journal and the contents. Recovery checks the header of the
+//! database before what is in the journal. Only the first problem is reported.
 //!
 //! # Limits
 //!
 //! - Success means the file is the recorded one, with the expected markers and
-//!   exactly the expected tables. Their rows are not checked. It does not
+//!   exactly the expected tables. Their rows are not checked, except that recovery
+//!   looks for damaged pages and indexes and for rows that refer to missing ones.
+//!   Nothing checks existing rows against the tables' constraints. It does not
 //!   authenticate the file or prove its integrity. It cannot reveal edits made in
 //!   place, an older copy restored over the same file, or earlier or offline
 //!   tampering. It says nothing about what the service account does later.
 //! - Any other version is refused and left as it is, whether older or newer.
-//! - A failed or interrupted save can leave data in the journal. So may losing
-//!   power, which was not tested. Every later call then refuses the database and
-//!   leaves both files alone. There is no recovery yet, so no program may save
-//!   anything before there is.
+//! - A failed or interrupted save can leave data in the journal. Verifying and
+//!   saving then refuse the database and leave both files alone.
+//! - Recovery is for a process that ended during a save and for a journal that
+//!   Windows could not empty. Losing power was not tested. It refuses a journal it
+//!   does not recognize, a database that grew, shrank or is over 64 MiB, and
+//!   anything damaged. Those cases need manual attention. It cannot tell whether a
+//!   journal that looks right was altered.
 //! - A revision only orders the saves of one source. It cannot tell a caller
-//!   that restarted whether its last, unconfirmed save was kept.
+//!   that restarted whether its last, unconfirmed save was kept, and neither can
+//!   recovery. No program may save anything until that is handled.
 //! - Holding the directory and files open blocks ordinary renames and deletion.
 //!   It does not block POSIX-style renames, handles that were already open,
 //!   hard links or other changes made by administrators or SYSTEM.
@@ -101,6 +121,7 @@
 
 #![forbid(unsafe_code)]
 
+mod recover;
 mod save;
 mod schema;
 #[cfg(test)]
@@ -108,7 +129,7 @@ mod tests;
 
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Seek};
 use std::os::windows::fs::OpenOptionsExt;
 use std::time::Duration;
 
@@ -116,6 +137,7 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 use stillwatch_directory::{RecordedDirectory, Setup, begin_setup, open_recorded};
 
+pub use recover::recover_existing;
 pub use save::{EnumerationFailure, MachineSource, SaveError, record_enumeration_failure};
 use schema::Object;
 
@@ -151,7 +173,10 @@ pub enum Error {
     /// was refused, or a file could not be checked.
     Directory(stillwatch_directory::Error),
     /// The journal is not empty, or there is a WAL or shared-memory file. When
-    /// creating, any existing journal counts. Everything was left in place.
+    /// creating, any existing journal counts, and when recovering, only one that
+    /// is not recognized. Everything was left in place, with one exception: if the
+    /// journal is still not empty after a save or after SQLite undid one, the
+    /// database may have changed.
     SidecarPresent,
     /// A file or link already has the name of the database or its journal.
     AlreadyExists,
@@ -166,10 +191,12 @@ pub enum Error {
     /// The database or its journal is protected but is not the recorded one.
     ReplacedFile,
     /// Another application's database, or a version, journal format or text
-    /// encoding this build does not support.
+    /// encoding this build does not support. When recovering, also a page size or
+    /// length it does not support.
     Unsupported,
     /// Not a SQLite database, damaged, or with missing, changed or unexpected
-    /// schema objects. When saving, also a revision that cannot be continued.
+    /// schema objects. When saving, also a revision that cannot be continued, and
+    /// when recovering, also an unexpected length or damage in the tables.
     Malformed,
     /// Another call is using the directory, or another program is using the
     /// directory or the database in a conflicting way.
@@ -297,7 +324,7 @@ fn verify(
 
 /// The checked files that SQLite uses. Holding them pins their names.
 struct Files {
-    _database: File,
+    database: File,
     journal: File,
 }
 
@@ -313,18 +340,34 @@ fn open_existing(
     access: OpenFlags,
 ) -> Result<(Files, Connection), Error> {
     let path = database_path(directory);
-    refuse_wal(&path)?;
-    let database = open_file(&path, &mut OpenOptions::new())?;
-    check_database(&database).map_err(directory_error)?;
-    let journal = open_file(&format!("{path}{JOURNAL_SUFFIX}"), &mut OpenOptions::new())?;
-    check_empty_journal(&journal, check_journal)?;
-    check_header(&database)?;
+    let files = open_files(
+        &path,
+        check_database,
+        |journal| check_empty_journal(journal, check_journal),
+        &mut OpenOptions::new(),
+    )?;
+    let (header, length) = read_header(&files.database)?;
+    check_header(&header, length)?;
     let connection = open(&path, access)?;
-    let files = Files {
-        _database: database,
-        journal,
-    };
     Ok((files, connection))
+}
+
+/// Opens both files and checks them, but not what the database contains. Only the
+/// journal can be opened for more than reading.
+///
+/// `path` must come from [`database_path`].
+fn open_files(
+    path: &str,
+    check_database: impl FnOnce(&File) -> Checked,
+    check_journal: impl FnOnce(&File) -> Result<(), Error>,
+    journal_options: &mut OpenOptions,
+) -> Result<Files, Error> {
+    refuse_wal(path)?;
+    let database = open_file(path, &mut OpenOptions::new())?;
+    check_database(&database).map_err(directory_error)?;
+    let journal = open_file(&format!("{path}{JOURNAL_SUFFIX}"), journal_options)?;
+    check_journal(&journal)?;
+    Ok(Files { database, journal })
 }
 
 /// A journal with contents can hold data needed for recovery, and SQLite may
@@ -372,20 +415,26 @@ fn open_file(path: &str, options: &mut OpenOptions) -> Result<File, Error> {
         .map_err(file_error)
 }
 
-/// Checks the file before SQLite sees it, because even a read-only connection
-/// can create sidecars for a WAL database.
-fn check_header(mut file: &File) -> Result<(), Error> {
+/// Gives the start of the database and the length of the whole file.
+fn read_header(mut file: &File) -> Result<([u8; HEADER_LEN], u64), Error> {
     let length = file.metadata().map_err(file_error)?.len();
     if length == 0 {
         return Err(Error::Uninitialized);
     }
 
     let mut header = [0; HEADER_LEN];
+    file.rewind().map_err(file_error)?;
     file.read_exact(&mut header)
         .map_err(|error| match error.kind() {
             io::ErrorKind::UnexpectedEof => Error::Malformed,
             _ => file_error(error),
         })?;
+    Ok((header, length))
+}
+
+/// Checks the database before SQLite sees it, because even a read-only connection
+/// can create sidecars for a WAL database.
+fn check_header(header: &[u8; HEADER_LEN], length: u64) -> Result<(), Error> {
     if !header.starts_with(HEADER_MAGIC) {
         return Err(Error::Malformed);
     }

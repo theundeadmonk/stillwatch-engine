@@ -29,8 +29,8 @@ const MACHINE_SCOPE: &str = "SELECT kind, sid, revision, confirmed, confirmed_at
     attempted, outcome, key_failure, error, has_gaps, uncertainty
     FROM scope WHERE sid = '' ORDER BY kind";
 
-/// Gets in the way of the journal at this path until the result is dropped.
-type Obstruct = fn(&str) -> Box<dyn Any>;
+/// Gets in the way of this connection's journal until the result is dropped.
+type Obstruct = fn(&Connection) -> Box<dyn Any>;
 
 thread_local! {
     /// What happens to the journal of this thread's next save.
@@ -41,19 +41,22 @@ thread_local! {
 /// Called by every save inside its transaction, after the change.
 pub fn before_commit(connection: &Connection) {
     if let Some(obstruct) = OBSTRUCT.take() {
-        // This writes the journal, then the changed pages of the database.
-        connection.cache_flush().expect("flush changes");
-        let journal = format!("{}-journal", connection.path().expect("database path"));
-        OBSTRUCTION.set(Some(obstruct(&journal)));
+        OBSTRUCTION.set(Some(obstruct(connection)));
     }
 }
 
+fn journal_path(connection: &Connection) -> String {
+    format!("{}-journal", connection.path().expect("database path"))
+}
+
 /// SQLite can no longer write to the journal, so the commit fails.
-fn lock(journal: &str) -> Box<dyn Any> {
+fn lock(connection: &Connection) -> Box<dyn Any> {
+    // This writes the journal, then the changed pages of the database.
+    connection.cache_flush().expect("flush changes");
     let journal = OpenOptions::new()
         .read(true)
         .write(true)
-        .open(journal)
+        .open(journal_path(connection))
         .expect("open journal");
     journal.lock().expect("lock journal");
     Box::new(journal)
@@ -80,14 +83,15 @@ impl Drop for Mapping {
     }
 }
 
-/// Mapping a file needs unsafe code, so this leaves it to PowerShell.
-fn map(journal: &str) -> Box<dyn Any> {
+/// SQLite can no longer empty the journal, but commits without an error. Mapping
+/// a file needs unsafe code, so this leaves it to PowerShell.
+fn map(connection: &Connection) -> Box<dyn Any> {
     let windows = env::var("SystemRoot").expect("find Windows");
     let powershell = format!("{windows}\\System32\\WindowsPowerShell\\v1.0\\powershell.exe");
     let mut mapping = Mapping(
         Command::new(powershell)
             .args(["-NoProfile", "-NonInteractive", "-Command", MAP_SCRIPT])
-            .env("STILLWATCH_TEST_MAP", journal)
+            .env("STILLWATCH_TEST_MAP", journal_path(connection))
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .spawn()
@@ -99,6 +103,19 @@ fn map(journal: &str) -> Box<dyn Any> {
         .expect("wait for mapping");
     assert_eq!(line.trim_end(), "MAPPED");
     Box::new(mapping)
+}
+
+/// Saves while the journal is mapped, and gives the mapping.
+pub fn save_mapped(fixture: &Fixture) -> Box<dyn Any> {
+    save_obstructed(fixture, map, Error::SidecarPresent)
+}
+
+/// The save must be unconfirmed because of `expected`.
+fn save_obstructed(fixture: &Fixture, obstruct: Obstruct, expected: Error) -> Box<dyn Any> {
+    OBSTRUCT.set(Some(obstruct));
+    let unconfirmed = Err(SaveError::Unconfirmed(expected));
+    assert_eq!(fixture.save(FIRST_FAILURE), unconfirmed);
+    OBSTRUCTION.take().expect("obstruction")
 }
 
 fn rows(connection: &Connection, sql: &str) -> Vec<Vec<Value>> {
@@ -318,10 +335,7 @@ fn a_save_that_leaves_its_journal_is_unconfirmed() {
         fixture.create().expect("create database");
         let before = snapshot(&fixture.0);
 
-        OBSTRUCT.set(Some(obstruct));
-        let unconfirmed = Err(SaveError::Unconfirmed(expected));
-        assert_eq!(fixture.save(FIRST_FAILURE), unconfirmed, "{name}");
-        drop(OBSTRUCTION.take().expect("obstruction"));
+        drop(save_obstructed(&fixture, obstruct, expected));
 
         let after = snapshot(&fixture.0);
         assert_eq!(after.len(), before.len(), "{name}");
@@ -350,7 +364,7 @@ fn a_journal_that_fails_its_last_check_is_unconfirmed() {
         true => Ok(()),
         false => Err(DirectoryError::FileNotProtected),
     };
-    let path = fixture.0.to_str().expect("UTF-8 path");
+    let path = fixture.path();
     let result = save(path, |_| Ok(()), check_journal, FIRST_FAILURE);
     let unconfirmed = Err(SaveError::Unconfirmed(Error::UnprotectedFile));
     assert_eq!(result, unconfirmed);

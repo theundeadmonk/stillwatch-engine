@@ -13,7 +13,7 @@ use crate::{
 };
 
 #[cfg(test)]
-mod tests;
+pub mod tests;
 
 /// The value of `PRAGMA synchronous` that means FULL.
 const SYNCHRONOUS_FULL: i64 = 2;
@@ -73,7 +73,8 @@ pub struct EnumerationFailure {
 }
 
 /// Why a save was not confirmed. After any of these, the journal may not be
-/// empty, which makes every later call fail with [`Error::SidecarPresent`].
+/// empty, which makes verifying and saving fail with [`Error::SidecarPresent`]
+/// until [`recover_existing`](crate::recover_existing) succeeds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveError {
     /// Another revision is current, so this save may be stale or a repetition.
@@ -112,8 +113,8 @@ impl std::error::Error for SaveError {}
 /// The caller must meet the [caller obligations](crate#caller-obligations).
 /// Only the service may call this, after checking its own token. Setup and
 /// other elevated programs must not. **Nothing may call it in production until
-/// there is a safe way to recover from a leftover journal and to handle
-/// unconfirmed saves after a restart.**
+/// there is a safe way to handle unconfirmed saves after a restart.** Recovery
+/// does not tell whether they lasted.
 pub fn record_enumeration_failure(failure: EnumerationFailure) -> Result<i64, SaveError> {
     save_recorded(open_recorded(), failure)
 }

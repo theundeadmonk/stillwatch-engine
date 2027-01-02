@@ -42,10 +42,17 @@ revision it follows, so a stale or repeated one is refused. It counts only if
 SQLite commits it and closes the database without an error, and the journal is
 empty afterwards.
 
-**No program uses this yet.** A failed save or a loss of power can leave data in
-the journal. Every later call then refuses the database, and there is no recovery.
-Safe recovery and a way to handle unconfirmed saves after a restart must come
-first.
+A failed or interrupted save can leave data in the journal. Verifying and saving
+then refuse the database. A separate recovery call lets SQLite undo such a save,
+or empties a journal that SQLite had not finished writing. It only accepts a
+journal exactly like those this save leaves, and a database whose length did not
+change. Anything else is refused and left as it was. Recovery always looks for
+damage in the whole database before it succeeds. If it fails, the database must
+not be used until it succeeds, even if verification does.
+
+**No program saves or recovers yet.** Recovery does not tell whether an
+unconfirmed save lasted, so a way to handle those after a restart must come first.
+Recovery after a loss of power was not tested.
 
 Setup is only for a known first installation. It creates the directory, the
 database and an empty journal, `inventory.sqlite3-journal`, which SQLite then uses
@@ -53,11 +60,13 @@ for every save and never deletes. Last, it writes the Windows file identities of
 all three to a protected registry key, `HKLM\SOFTWARE\StillwatchData`.
 Verification reads that record first, so a new process can tell the originals from
 replacements, even exact copies. It also checks their owner and permissions, and
-that the journal is empty, before SQLite opens the database. The record is written
-once and never updated.
+that the journal is empty, before SQLite opens the database. Recovery does the
+same, except for what it accepts in the journal. The record is written once and
+never updated.
 
 If a check finds anything unexpected, such as a missing record, a journal with
 contents or changed permissions, the call fails and leaves everything as it was.
+Only recovery can already have undone a save or emptied the journal by then.
 Nothing is migrated, repaired, reset or deleted automatically, so these cases need
 manual attention:
 
@@ -77,9 +86,8 @@ manual attention:
   replace an existing database.
 
 Only one call can use the directory at a time, and none of them wait. A second
-setup is refused. Verifying or saving during another call reports that the
-database is busy, or that the record is missing or incomplete if setup is still
-running.
+setup is refused. Any other call reports that the database is busy, or that the
+record is missing or incomplete if setup is still running.
 
 These checks do not protect against administrators or offline changes. They do
 not notice edits made inside the original file or an older version restored over
@@ -113,7 +121,7 @@ finish in this order, which the libraries do not check:
 Once the service has ever run, elevated programs must never open the database or
 the files next to it with SQLite again, even if the service is stopped. The
 service could have changed them. From then on, only the service itself may verify
-the database, after checking its own restrictions.
+or recover the database, after checking its own restrictions.
 
 These permissions do not prove which program is using the account, and do not
 protect the contents if the service is compromised. It could then change the
@@ -578,11 +586,11 @@ only the generated name. It starts them itself, as the ignored test
 `reopens_a_real_database_by_name`, which does nothing when run alone. This shows
 that a fresh process can verify the database after the handles used to create it
 are closed. The process that created it is still running. The test also saves one
-made-up failure, then checks that saving is refused wherever verification is. The
-second one stops setup just before the record is written and checks that nothing
-adopts what is left. Normal test runs also start PowerShell once, to keep a
-temporary journal mapped into memory during a save. Restarting Windows and losing
-power are not tested.
+made-up failure, then checks that saving and recovery are refused wherever
+verification is. The second one stops setup just before the record is written and
+checks that nothing adopts what is left. Normal test runs also start PowerShell a
+few times, to keep a temporary journal mapped into memory during a save.
+Restarting Windows and losing power are not tested.
 
 To check access from a standard user account, set one or both of these variables
 to `1` first. At each pause the test prints one line, then waits for a newline or

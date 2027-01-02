@@ -80,7 +80,7 @@ impl Fixture {
         fs::write(self.journal(), b"").expect("write journal");
     }
 
-    fn path(&self) -> &str {
+    pub fn path(&self) -> &str {
         self.0.to_str().expect("UTF-8 fixture path")
     }
 
@@ -104,6 +104,10 @@ impl Fixture {
 
     pub fn save(&self, failure: EnumerationFailure) -> Result<i64, SaveError> {
         super::save::save(self.path(), |_| Ok(()), |_| Ok(()), failure)
+    }
+
+    pub fn recover(&self) -> Result<(), Error> {
+        super::recover::recover(self.path(), |_| Ok(()), |_| Ok(()))
     }
 
     /// Verifying and saving must both fail in this way.
@@ -287,6 +291,10 @@ fn both_files_are_pinned_until_the_call_ends() {
     let saved = super::save::save(path, database_is_pinned, both_are_pinned, FIRST_FAILURE);
     assert_eq!(saved, Ok(1));
     assert_eq!(checks.get(), 2, "also after SQLite closed the database");
+    checks.set(0);
+    let recovered = super::recover::recover(path, database_is_pinned, both_are_pinned);
+    assert_eq!(recovered, Ok(()));
+    assert_eq!(checks.get(), 2, "also after SQLite closed the database");
 
     for path in [fixture.database(), fixture.journal()] {
         fs::write(&other, b"other").expect("write other file");
@@ -439,6 +447,8 @@ fn directory_and_record_failures_are_reported() {
     ] {
         assert_eq!(super::set_up(Err(failure)), Err(expected));
         assert_eq!(super::verify_recorded(Err(failure)), Err(expected));
+        let recovered = super::recover::recover_recorded(Err(failure));
+        assert_eq!(recovered, Err(expected));
         let saved = super::save::save_recorded(Err(failure), FIRST_FAILURE);
         assert_eq!(saved, Err(SaveError::NotSaved(expected)));
     }
@@ -480,6 +490,10 @@ impl ProtectedFixture {
         super::save::save_recorded(self.0.open_recorded(), FIRST_FAILURE)
     }
 
+    fn recover(&self) -> Result<(), Error> {
+        super::recover::recover_recorded(self.0.open_recorded())
+    }
+
     /// Verifies in a new process that is given only the name.
     fn verify_in_new_process(&self) -> String {
         let output = Command::new(env::current_exe().expect("find test executable"))
@@ -506,6 +520,7 @@ impl ProtectedFixture {
         assert_eq!(self.verify(), Err(verify), "verify: {name}");
         let save = Err(SaveError::NotSaved(verify));
         assert_eq!(self.save(), save, "save: {name}");
+        assert_eq!(self.recover(), Err(verify), "recover: {name}");
         assert_eq!(snapshot(path), before, "files: {name}");
     }
 }
@@ -551,6 +566,7 @@ fn creates_and_reopens_a_real_database() {
     assert_clean(&saved);
     assert!(saved != valid);
     assert_eq!(fixture.save(), Err(SaveError::Conflict { current: 1 }));
+    assert_eq!(fixture.recover(), Ok(()));
     assert_eq!(snapshot(directory), saved);
     assert_eq!(fixture.verify_in_new_process(), "Ok(())");
 

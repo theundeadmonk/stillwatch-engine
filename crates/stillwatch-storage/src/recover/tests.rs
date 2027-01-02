@@ -267,7 +267,7 @@ fn surplus_pages_of_another_file_are_kept() {
     let fixture = Fixture::new("recover-other");
     let mut database = GROWN.before.clone();
     database.extend([0; PAGE]);
-    write(&fixture, &database, b"");
+    fixture.write(&database);
     let checks = Cell::new(0);
     let replaced_later = |_: &fs::File| match checks.replace(checks.get() + 1) {
         0 => Ok(()),
@@ -381,7 +381,7 @@ fn a_damaged_database_is_refused_unchanged() {
         }
         // Surplus pages are only removed from a sound database.
         database.extend([0; PAGE]);
-        write(&fixture, &database, b"");
+        fixture.write(&database);
         assert_refused(&fixture, Error::Malformed, name);
     }
 }
@@ -528,20 +528,15 @@ fn a_database_of_another_length_is_refused_unchanged() {
     assert_refused(&fixture, Error::SidecarPresent, "unsynced, surplus");
 
     // Without a journal, nothing explains missing pages.
-    write(&fixture, &resized(whole, pages + 1), b"");
+    fixture.write(&resized(whole, pages + 1));
     assert_refused(&fixture, Error::Malformed, "no journal, pages missing");
 
     // Nothing writes the new part, so this is quick.
-    let length = bytes(MAX_PAGES + 1);
-    write(
-        &fixture,
-        &resized(whole, (length / PAGE as u64) as u32),
-        b"",
-    );
+    fixture.write(&resized(whole, MAX_PAGES + 1));
     fs::OpenOptions::new()
         .write(true)
         .open(fixture.database())
-        .and_then(|file| file.set_len(length))
+        .and_then(|file| file.set_len(bytes(MAX_PAGES + 1)))
         .expect("extend database");
     assert_eq!(fixture.recover(), Err(Error::Unsupported));
 }

@@ -7,9 +7,8 @@
 //!
 //! The database lives in the protected directory from `stillwatch-directory`.
 //! [`create_new`] creates both, adds an empty rollback journal and records the
-//! identities of all three in the registry. [`verify_existing`],
-//! [`record_enumeration_failure`] and [`recover_existing`] find them through that
-//! record, so they work in a new process. No function accepts a path or an
+//! identities of all three in the registry. Everything else finds them through that
+//! record, so it works in a new process. No function accepts a path or an
 //! identity.
 //!
 //! # The journal
@@ -19,6 +18,48 @@
 //! not delete it. It is empty unless a save is running or was not finished.
 //! SQLite empties it to commit, instead of deleting it as it does by default.
 //! Only [`recover_existing`] accepts a journal with contents.
+//!
+//! # Starting over
+//!
+//! Nothing can tell whether a save lasted that was interrupted or not confirmed.
+//! It is therefore never counted or repeated. The caller starts over instead:
+//!
+//! ```no_run
+//! use stillwatch_storage::{EnumerationFailure, MachineSource, recover_existing};
+//!
+//! # fn main() -> Result<(), Box<dyn std::error::Error>> {
+//! let recovered = recover_existing()?;
+//! let pass = recovered.begin(MachineSource::Registry64)?;
+//! // Only now read that source from its start. Listing its entries fails.
+//! let failure = EnumerationFailure {
+//!     attempted: 0,
+//!     error: 5,
+//!     has_gaps: false,
+//! };
+//! let recovered = pass.record_enumeration_failure(failure)?;
+//! let pass = recovered.begin(MachineSource::Registry32)?;
+//! # drop(pass);
+//! # Ok(())
+//! # }
+//! ```
+//!
+//! [`Recovered::begin`] remembers the current revision of one source, and the
+//! [`MachinePass`] only saves if it still is. Each step uses up the value before
+//! it. After an error, or once a value is dropped, only another successful
+//! [`recover_existing`] allows a pass to begin. That includes a pass that was
+//! cancelled or succeeded, because there is no way to save that yet.
+//!
+//! The types cannot enforce the rest. The caller must:
+//!
+//! - Have only one writer, with one such chain of values at a time. It holds one
+//!   pass, so passes that overlap, such as those of `DesktopMonitor` in
+//!   `stillwatch-collector`, cannot use it as they are.
+//! - Recover each time it starts and after every error. Before that, discard every
+//!   earlier value and result, including a [`MachinePass`] that is left.
+//! - Stop if recovery fails, as described below.
+//! - Begin before the pass reads anything, and save only the failure of that pass,
+//!   never an older result. If it also monitors changes, it must do so from before
+//!   the pass until after it.
 //!
 //! # Caller obligations
 //!
@@ -41,8 +82,8 @@
 //! with SQLite again, so it must not call [`verify_existing`] either. From then
 //! on only the service may call it, after checking that its own token is the
 //! restricted one it should have. `stillwatch-writer` does that. The same is
-//! always required for [`record_enumeration_failure`] and [`recover_existing`],
-//! which no program calls yet.
+//! always required for [`recover_existing`] and everything that follows from it,
+//! which no program uses yet.
 //!
 //! If [`recover_existing`] fails, the caller must stop using the database until it
 //! succeeds, whatever [`verify_existing`] says.
@@ -54,8 +95,8 @@
 //! Each call locks the directory, then opens the database and the journal, checks
 //! their type, links, volume, owner and permissions, and keeps both open while
 //! SQLite uses them. All calls but setup also compare the directory and the open
-//! files with the record. Verifying and saving require an empty journal, and
-//! recovery one it recognizes. Only then does SQLite open anything. The directory
+//! files with the record. Recovery requires a journal it recognizes, and everything
+//! else an empty one. Only then does SQLite open anything. The directory
 //! stays locked until SQLite and the files are closed.
 //! Temporary storage stays in memory.
 //!
@@ -70,11 +111,11 @@
 //! save.
 //!
 //! Recovery lets SQLite undo an interrupted save only if the journal looks exactly
-//! like one from [`record_enumeration_failure`] and the database still has its
-//! original length. If SQLite had not finished writing the journal, it had not
-//! touched the database, so the journal is emptied once the database has passed
-//! every check. Recovery always looks for damage in the whole database, in a new
-//! read-only connection, then checks both files again.
+//! like one from a [`MachinePass`] and the database still has its original length.
+//! If SQLite had not finished writing the journal, it had not touched the database,
+//! so the journal is emptied once the database has passed every check. Recovery
+//! always looks for damage in the whole database, in a new read-only connection,
+//! then checks both files again.
 //!
 //! # Concurrency
 //!
@@ -95,16 +136,16 @@
 //!   place, an older copy restored over the same file, or earlier or offline
 //!   tampering. It says nothing about what the service account does later.
 //! - Any other version is refused and left as it is, whether older or newer.
-//! - A failed or interrupted save can leave data in the journal. Verifying and
-//!   saving then refuse the database and leave both files alone.
+//! - A failed or interrupted save can leave data in the journal. Everything but
+//!   recovery then refuses the database and leaves both files alone.
 //! - Recovery is for a process that ended during a save and for a journal that
 //!   Windows could not empty. Losing power was not tested. It refuses a journal it
 //!   does not recognize, a database that grew, shrank or is over 64 MiB, and
 //!   anything damaged. Those cases need manual attention. It cannot tell whether a
 //!   journal that looks right was altered.
-//! - A revision only orders the saves of one source. It cannot tell a caller
-//!   that restarted whether its last, unconfirmed save was kept, and neither can
-//!   recovery. No program may save anything until that is handled.
+//! - A revision only orders the saves of one source that were kept. It reveals a
+//!   competing save, but not whether an unconfirmed one was kept, nor whether the
+//!   source itself changed or a result is fresh. Recovery cannot tell either.
 //! - Holding the directory and files open blocks ordinary renames and deletion.
 //!   It does not block POSIX-style renames, handles that were already open,
 //!   hard links or other changes made by administrators or SYSTEM.
@@ -121,6 +162,7 @@
 
 #![forbid(unsafe_code)]
 
+mod pass;
 mod recover;
 mod save;
 mod schema;
@@ -137,8 +179,8 @@ use rusqlite::config::DbConfig;
 use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 use stillwatch_directory::{RecordedDirectory, Setup, begin_setup, open_recorded};
 
-pub use recover::recover_existing;
-pub use save::{EnumerationFailure, MachineSource, SaveError, record_enumeration_failure};
+pub use pass::{MachinePass, Recovered, recover_existing};
+pub use save::{EnumerationFailure, MachineSource, SaveError};
 use schema::Object;
 
 const FILE_NAME: &str = "inventory.sqlite3";
@@ -195,8 +237,9 @@ pub enum Error {
     /// length it does not support.
     Unsupported,
     /// Not a SQLite database, damaged, or with missing, changed or unexpected
-    /// schema objects. When saving, also a revision that cannot be continued, and
-    /// when recovering, also an unexpected length or damage in the tables.
+    /// schema objects. When beginning a pass or saving, also a revision that cannot
+    /// be continued, and when recovering, also an unexpected length or damage in
+    /// the tables.
     Malformed,
     /// Another call is using the directory, or another program is using the
     /// directory or the database in a conflicting way.
@@ -311,15 +354,30 @@ fn verify(
     check_database: impl FnOnce(&File) -> Checked,
     check_journal: impl FnOnce(&File) -> Checked,
 ) -> Result<(), Error> {
+    read(directory, check_database, check_journal, |connection| {
+        check_contents(connection, APPLICATION_ID, USER_VERSION, schema::OBJECTS)
+    })
+}
+
+/// Checks both files, then reads in one transaction. `read_contents` must check the
+/// contents before it relies on them.
+///
+/// `directory` has the same requirements as in [`create`].
+fn read<T>(
+    directory: &str,
+    check_database: impl FnOnce(&File) -> Checked,
+    check_journal: impl FnOnce(&File) -> Checked,
+    read_contents: impl FnOnce(&Connection) -> Result<T, Error>,
+) -> Result<T, Error> {
     let access = OpenFlags::SQLITE_OPEN_READ_ONLY;
     let (_files, mut connection) = open_existing(directory, check_database, check_journal, access)?;
     let result = connection
         .transaction()
         .map_err(sqlite_error)
-        .and_then(|transaction| {
-            check_contents(&transaction, APPLICATION_ID, USER_VERSION, schema::OBJECTS)
-        });
-    result.and(close(connection))
+        .and_then(|transaction| read_contents(&transaction));
+    let closed = close(connection);
+    let value = result?;
+    closed.map(|()| value)
 }
 
 /// The checked files that SQLite uses. Holding them pins their names.

@@ -17,17 +17,17 @@ use stillwatch_directory::fixture::{
     Fixture as DirectoryFixture, open_recorded, pause_after_recording, pause_if_requested,
 };
 
-use super::{EnumerationFailure, Error, FILE_NAME, MachineSource, SaveError, TEMP_STORE_MEMORY};
+use super::save::Request;
+use super::save::tests::FIRST_ATTEMPT;
+use super::{Error, FILE_NAME, MachinePass, MachineSource, SaveError, TEMP_STORE_MEMORY};
 
 const JOURNAL_NAME: &str = "inventory.sqlite3-journal";
 
 /// The first save for a source that has none yet.
-pub const FIRST_FAILURE: EnumerationFailure = EnumerationFailure {
+pub const FIRST_FAILURE: Request = Request {
     source: MachineSource::Registry64,
     expected_revision: 0,
-    attempted: 100,
-    error: 5,
-    has_gaps: false,
+    failure: FIRST_ATTEMPT,
 };
 
 type Files = BTreeMap<OsString, Vec<u8>>;
@@ -102,17 +102,23 @@ impl Fixture {
         super::verify(self.path(), |_| Ok(()), |_| Ok(()))
     }
 
-    pub fn save(&self, failure: EnumerationFailure) -> Result<i64, SaveError> {
-        super::save::save(self.path(), |_| Ok(()), |_| Ok(()), failure)
+    pub fn begin(&self, source: MachineSource) -> Result<MachinePass, Error> {
+        super::pass::begin(self.path(), |_| Ok(()), |_| Ok(()), source)
+    }
+
+    pub fn save(&self, request: Request) -> Result<i64, SaveError> {
+        super::save::save(self.path(), |_| Ok(()), |_| Ok(()), request)
     }
 
     pub fn recover(&self) -> Result<(), Error> {
         super::recover::recover(self.path(), |_| Ok(()), |_| Ok(()))
     }
 
-    /// Verifying and saving must both fail in this way.
+    /// Verifying, beginning a pass and saving must all fail in this way.
     pub fn assert_refused(&self, expected: Error, name: &str) {
         assert_eq!(self.verify(), Err(expected), "verify: {name}");
+        let begun = self.begin(MachineSource::Registry64);
+        assert_eq!(begun.map(drop), Err(expected), "begin: {name}");
         let refused = Err(SaveError::NotSaved(expected));
         assert_eq!(self.save(FIRST_FAILURE), refused, "save: {name}");
     }
@@ -449,6 +455,8 @@ fn directory_and_record_failures_are_reported() {
         assert_eq!(super::verify_recorded(Err(failure)), Err(expected));
         let recovered = super::recover::recover_recorded(Err(failure));
         assert_eq!(recovered, Err(expected));
+        let begun = super::pass::begin_recorded(Err(failure), MachineSource::Registry64);
+        assert_eq!(begun.map(drop), Err(expected));
         let saved = super::save::save_recorded(Err(failure), FIRST_FAILURE);
         assert_eq!(saved, Err(SaveError::NotSaved(expected)));
     }
@@ -486,8 +494,12 @@ impl ProtectedFixture {
         super::verify_recorded(self.0.open_recorded())
     }
 
-    fn save(&self) -> Result<i64, SaveError> {
-        super::save::save_recorded(self.0.open_recorded(), FIRST_FAILURE)
+    fn begin(&self) -> Result<MachinePass, Error> {
+        super::pass::begin_recorded(self.0.open_recorded(), MachineSource::Registry64)
+    }
+
+    fn save(&self, request: Request) -> Result<i64, SaveError> {
+        super::save::save_recorded(self.0.open_recorded(), request)
     }
 
     fn recover(&self) -> Result<(), Error> {
@@ -518,8 +530,9 @@ impl ProtectedFixture {
         let setup = Err(Error::Directory(setup));
         assert_eq!(self.create(), setup, "create: {name}");
         assert_eq!(self.verify(), Err(verify), "verify: {name}");
+        assert_eq!(self.begin().map(drop), Err(verify), "begin: {name}");
         let save = Err(SaveError::NotSaved(verify));
-        assert_eq!(self.save(), save, "save: {name}");
+        assert_eq!(self.save(FIRST_FAILURE), save, "save: {name}");
         assert_eq!(self.recover(), Err(verify), "recover: {name}");
         assert_eq!(snapshot(path), before, "files: {name}");
     }
@@ -561,11 +574,18 @@ fn creates_and_reopens_a_real_database() {
     assert_eq!(fixture.verify_in_new_process(), "Ok(())");
     assert_eq!(fixture.verify(), Ok(()));
 
-    assert_eq!(fixture.save(), Ok(1));
+    // Each call takes the lock again, so a pass does not hold it.
+    assert_eq!(fixture.recover(), Ok(()));
+    let [first, stale] = [(); 2].map(|()| fixture.begin().expect("begin"));
+    let record = |pass: MachinePass| {
+        let recovered = pass.record(FIRST_ATTEMPT, |request| fixture.save(request));
+        recovered.map(drop)
+    };
+    assert_eq!(record(first), Ok(()));
     let saved = snapshot(directory);
     assert_clean(&saved);
     assert!(saved != valid);
-    assert_eq!(fixture.save(), Err(SaveError::Conflict { current: 1 }));
+    assert_eq!(record(stale), Err(SaveError::Conflict { current: 1 }));
     assert_eq!(fixture.recover(), Ok(()));
     assert_eq!(snapshot(directory), saved);
     assert_eq!(fixture.verify_in_new_process(), "Ok(())");

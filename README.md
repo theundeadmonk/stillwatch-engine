@@ -37,22 +37,37 @@ they contain.
 
 The library can also save one kind of progress: that listing the entries of a
 registry view or of Windows Installer failed for the whole machine. It keeps
-everything already known and marks it as uncertain. Each save must name the
-revision it follows, so a stale or repeated one is refused. It counts only if
-SQLite commits it and closes the database without an error, and the journal is
-empty afterwards.
+everything already known and marks it as uncertain. It counts only if SQLite
+commits it and closes the database without an error, and the journal is empty
+afterwards.
 
-A failed or interrupted save can leave data in the journal. Verifying and saving
-then refuse the database. A separate recovery call lets SQLite undo such a save,
-or empties a journal that SQLite had not finished writing. It only accepts a
-journal exactly like those this save leaves, and a database whose length did not
+A failed or interrupted save can leave data in the journal. Everything but
+recovery then refuses the database. A separate recovery call lets SQLite undo such
+a save, or empties a journal that SQLite had not finished writing. It only accepts
+a journal exactly like those this save leaves, and a database whose length did not
 change. Anything else is refused and left as it was. Recovery always looks for
 damage in the whole database before it succeeds. If it fails, the database must
 not be used until it succeeds, even if verification does.
 
-**No program saves or recovers yet.** Recovery does not tell whether an
-unconfirmed save lasted, so a way to handle those after a restart must come first.
-Recovery after a loss of power was not tested.
+Nothing can tell whether an unconfirmed save lasted, so it is never counted or
+repeated. The library makes the caller start over instead:
+
+1. Recover the database, each time the program starts and after any error. Discard
+   all earlier results first, and stop if recovery fails.
+2. Begin a pass for one source. This remembers the source's current revision, a
+   number that grows with each save. Only then read the source from its start.
+3. If listing its entries fails, save that. The save is refused if another one came
+   in between. Once it is confirmed, the next pass can begin without a recovery.
+
+A pass that succeeds or is cancelled has nothing to save yet, so the next one
+needs another recovery. Only one pass can be under way at a time, so the
+[combined monitor](#monitoring-everything-together), whose passes overlap, cannot
+use this as it is. The caller must make sure that there is only one writer and
+that each result is fresh. Revisions only reveal competing saves, not changes in
+Windows.
+
+**No program saves or recovers yet.** Recovery after a loss of power was not
+tested.
 
 Setup is only for a known first installation. It creates the directory, the
 database and an empty journal, `inventory.sqlite3-journal`, which SQLite then uses
@@ -586,11 +601,11 @@ only the generated name. It starts them itself, as the ignored test
 `reopens_a_real_database_by_name`, which does nothing when run alone. This shows
 that a fresh process can verify the database after the handles used to create it
 are closed. The process that created it is still running. The test also saves one
-made-up failure, then checks that saving and recovery are refused wherever
-verification is. The second one stops setup just before the record is written and
-checks that nothing adopts what is left. Normal test runs also start PowerShell a
-few times, to keep a temporary journal mapped into memory during a save.
-Restarting Windows and losing power are not tested.
+made-up failure and refuses a stale one, then checks that beginning a pass, saving
+and recovery are refused wherever verification is. The second one stops setup just
+before the record is written and checks that nothing adopts what is left. Normal
+test runs also start PowerShell a few times, to keep a temporary journal mapped
+into memory during a save. Restarting Windows and losing power are not tested.
 
 To check access from a standard user account, set one or both of these variables
 to `1` first. At each pause the test prints one line, then waits for a newline or

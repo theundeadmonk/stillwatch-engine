@@ -7,8 +7,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension};
 use stillwatch_directory::{RecordedDirectory, open_recorded};
 
 use crate::{
-    APPLICATION_ID, Error, USER_VERSION, begin_writing, check_contents, close, directory_error,
-    open_existing, schema, sqlite_error,
+    APPLICATION_ID, Checked, Error, USER_VERSION, begin_writing, check_contents,
+    check_empty_journal, close, directory_error, open_existing, schema, sqlite_error,
 };
 
 #[cfg(test)]
@@ -71,8 +71,8 @@ pub struct EnumerationFailure {
     pub has_gaps: bool,
 }
 
-/// Why a save was not confirmed. After any of these, a journal can be left,
-/// which makes every later call fail with [`Error::SidecarPresent`].
+/// Why a save was not confirmed. After any of these, the journal may not be
+/// empty, which makes every later call fail with [`Error::SidecarPresent`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SaveError {
     /// Another revision is current, so this save may be stale or a repetition.
@@ -81,8 +81,9 @@ pub enum SaveError {
     Conflict { current: i64 },
     /// The save failed before it was committed.
     NotSaved(Error),
-    /// Committing, or closing the database afterwards, failed. The save may or
-    /// may not last. Do not count it, and do not repeat it blindly.
+    /// Committing, closing the database afterwards or checking that the journal
+    /// is empty again failed. The save may or may not last. Do not count it, and
+    /// do not repeat it blindly.
     Unconfirmed(Error),
 }
 
@@ -103,8 +104,9 @@ impl std::error::Error for SaveError {}
 ///
 /// This only changes the progress of that source. The entries and the last
 /// confirmed list stay as they are, but are marked as uncertain. Success means
-/// that SQLite committed the change and closed the database. See the
-/// [limits](crate#limits) for what a loss of power can still undo.
+/// that SQLite committed the change and closed the database, and that the journal
+/// was then the same file and empty. See the [limits](crate#limits) for losing
+/// power.
 ///
 /// The caller must meet the [caller obligations](crate#caller-obligations).
 /// Only the service may call this, after checking its own token. Setup and
@@ -123,23 +125,71 @@ pub fn save_recorded(
     let directory = directory
         .map_err(directory_error)
         .map_err(SaveError::NotSaved)?;
-    save(directory.path(), |file| directory.check_file(file), failure)
+    save(
+        directory.path(),
+        |file| directory.check_database(file),
+        |file| directory.check_journal(file),
+        failure,
+    )
 }
 
 /// `directory` has the same requirements as in [`create`](crate::create).
 pub fn save(
     directory: &str,
-    check_file: impl FnOnce(&File) -> Result<(), stillwatch_directory::Error>,
+    check_database: impl FnOnce(&File) -> Checked,
+    check_journal: impl Fn(&File) -> Checked,
     failure: EnumerationFailure,
 ) -> Result<i64, SaveError> {
     let access = OpenFlags::SQLITE_OPEN_READ_WRITE;
-    let (_file, mut connection) =
-        open_existing(directory, check_file, access).map_err(SaveError::NotSaved)?;
-    let result = commit(&mut connection, failure);
+    let (files, mut connection) = open_existing(directory, check_database, &check_journal, access)
+        .map_err(SaveError::NotSaved)?;
+    let result = keep_journal(&connection)
+        .map_err(SaveError::NotSaved)
+        .and_then(|()| commit(&mut connection, failure));
     let closed = close(connection);
     let revision = result?;
-    closed.map_err(SaveError::Unconfirmed)?;
+    // SQLite ignores it if Windows cannot empty the journal because a program has
+    // mapped it into memory. The next connection would then undo the change.
+    closed
+        .and_then(|()| check_empty_journal(&files.journal, check_journal))
+        .map_err(SaveError::Unconfirmed)?;
     Ok(revision)
+}
+
+/// Makes SQLite commit by emptying its rollback journal, never by deleting it, and
+/// checks that it waits for the disk. Call this before anything else.
+///
+/// The order matters. Setting the journal mode is the first step that reads the
+/// database, and until it is done SQLite would delete a journal it is finished
+/// with. Exclusive locking makes it keep the file even then, and the size limit
+/// makes it empty the file instead of only clearing the start.
+pub fn keep_journal(connection: &Connection) -> Result<(), Error> {
+    let locking_mode: String = connection
+        .query_row("PRAGMA main.locking_mode = EXCLUSIVE", (), |row| row.get(0))
+        .map_err(sqlite_error)?;
+    if locking_mode != "exclusive" {
+        return Err(Error::Sqlite(None));
+    }
+    let size_limit: i64 = connection
+        .query_row("PRAGMA main.journal_size_limit = 0", (), |row| row.get(0))
+        .map_err(sqlite_error)?;
+    if size_limit != 0 {
+        return Err(Error::Sqlite(None));
+    }
+    let journal_mode: String = connection
+        .query_row("PRAGMA main.journal_mode = TRUNCATE", (), |row| row.get(0))
+        .map_err(sqlite_error)?;
+    if journal_mode != "truncate" {
+        return Err(Error::Sqlite(None));
+    }
+    // This is only known once the schema has been read.
+    let synchronous: i32 = connection
+        .pragma_query_value(Some("main"), "synchronous", |row| row.get(0))
+        .map_err(sqlite_error)?;
+    if synchronous != SYNCHRONOUS_FULL {
+        return Err(Error::Sqlite(None));
+    }
+    Ok(())
 }
 
 fn commit(connection: &mut Connection, failure: EnumerationFailure) -> Result<i64, SaveError> {
@@ -149,7 +199,7 @@ fn commit(connection: &mut Connection, failure: EnumerationFailure) -> Result<i6
     let revision = stage(&transaction, failure)?;
     #[cfg(test)]
     tests::before_commit(&transaction);
-    // SQLite can change the file and then fail to delete the journal. The next
+    // SQLite can change the file and then fail to empty the journal. The next
     // connection would undo the change, even though this one seems to be done.
     transaction
         .commit()
@@ -168,7 +218,6 @@ fn stage(transaction: &Connection, failure: EnumerationFailure) -> Result<i64, S
 
 fn current_revision(transaction: &Connection, source: MachineSource) -> Result<i64, Error> {
     check_contents(transaction, APPLICATION_ID, USER_VERSION, schema::OBJECTS)?;
-    check_durability(transaction)?;
     let revision = transaction
         .query_row(
             "SELECT revision FROM main.scope WHERE kind = ?1 AND sid = ''",
@@ -182,21 +231,6 @@ fn current_revision(transaction: &Connection, source: MachineSource) -> Result<i
         return Err(Error::Malformed);
     }
     Ok(revision)
-}
-
-/// Checks that SQLite deletes its rollback journal to commit and waits for the
-/// disk. Call this once the schema has been read, when both settings are known.
-fn check_durability(connection: &Connection) -> Result<(), Error> {
-    let journal_mode: String = connection
-        .pragma_query_value(Some("main"), "journal_mode", |row| row.get(0))
-        .map_err(sqlite_error)?;
-    let synchronous: i32 = connection
-        .pragma_query_value(Some("main"), "synchronous", |row| row.get(0))
-        .map_err(sqlite_error)?;
-    if journal_mode != "delete" || synchronous != SYNCHRONOUS_FULL {
-        return Err(Error::Sqlite(None));
-    }
-    Ok(())
 }
 
 fn write(

@@ -39,34 +39,39 @@ The library can also save one kind of progress: that listing the entries of a
 registry view or of Windows Installer failed for the whole machine. It keeps
 everything already known and marks it as uncertain. Each save must name the
 revision it follows, so a stale or repeated one is refused. It counts only if
-SQLite commits it and closes the database without an error.
+SQLite commits it and closes the database without an error, and the journal is
+empty afterwards.
 
-**No program uses this yet.** A failed save or a loss of power, even soon after a
-successful save, can leave a journal. Every later call then refuses the database,
-and there is no recovery. Safe recovery and a way to handle unconfirmed saves
-after a restart must come first.
+**No program uses this yet.** A failed save or a loss of power can leave data in
+the journal. Every later call then refuses the database, and there is no recovery.
+Safe recovery and a way to handle unconfirmed saves after a restart must come
+first.
 
-Setup is only for a known first installation. It creates the directory and the
-database, then writes their Windows file identities to a protected registry key,
-`HKLM\SOFTWARE\StillwatchData`. Verification reads that record first, so a new
-process can tell the original directory and database from replacements, even
-exact copies. It also checks their owner and permissions before reading the
-database. The record is written once and never updated.
+Setup is only for a known first installation. It creates the directory, the
+database and an empty journal, `inventory.sqlite3-journal`, which SQLite then uses
+for every save and never deletes. Last, it writes the Windows file identities of
+all three to a protected registry key, `HKLM\SOFTWARE\StillwatchData`.
+Verification reads that record first, so a new process can tell the originals from
+replacements, even exact copies. It also checks their owner and permissions, and
+that the journal is empty, before SQLite opens the database. The record is written
+once and never updated.
 
-If a check finds anything unexpected, such as a missing record, a leftover journal
-or changed permissions, the call fails and leaves everything as it was. Nothing is
-migrated, repaired, reset or deleted automatically, so these cases need manual
-attention:
+If a check finds anything unexpected, such as a missing record, a journal with
+contents or changed permissions, the call fails and leaves everything as it was.
+Nothing is migrated, repaired, reset or deleted automatically, so these cases need
+manual attention:
 
 - **Failed or interrupted setup** can leave the directory, an empty, partial or
   complete database, a journal or an incomplete record. Without a usable record
   even a complete database is refused, and setup cannot be repeated.
-- **Losing power** soon after setup can lose the record but keep the database,
+- **Losing power** soon after setup can lose the record but keep the files,
   because Windows does not write the registry and the disk together.
-- **System Restore, backups and disk copies** can bring back only one of the two
+- **System Restore, backups and disk copies** can bring back only some of them
   or give the files new identities. Verification then refuses them.
 - **Directories and keys from earlier builds** lack the service account's
   permissions described below. They are refused and never upgraded.
+- **Records from earlier builds** do not name a journal. They are refused and left
+  unchanged, and no journal is added to their database.
 - **Databases of another version**, such as version 1, which had no tables, are
   refused and left unchanged. This build only uses version 2, and setup does not
   replace an existing database.
@@ -89,11 +94,11 @@ everyday writes need no administrator rights. New directories, databases and key
 give its account, `NT SERVICE\StillwatchWriter`, only the access it will need:
 
 - List the directory and add files to it, but not folders.
-- Read and write the database, but not delete it.
-- Delete files it created itself, such as SQLite journals.
+- Read and write the database and its journal, but not delete them.
+- Delete files it created itself.
 - Read the registry record, but not change it.
 
-It cannot change the permissions of the directory, the database or the key.
+It cannot change the permissions of the directory, either file or the key.
 SYSTEM and Administrators keep full control, and nobody else gets access.
 
 The account's access starts as soon as the directory exists. Setup must therefore
@@ -101,8 +106,8 @@ finish in this order, which the libraries do not check:
 
 1. Take exclusive control of the installation. Establish that the service name is
    unused and that no process or token can still act as its account.
-2. Create the database and finish any verification. This includes checking the
-   result if creation reports that the record is unconfirmed.
+2. Create the database and its journal, and finish any verification. This includes
+   checking the result if creation reports that the record is unconfirmed.
 3. Only then register or start the service.
 
 Once the service has ever run, elevated programs must never open the database or
@@ -565,15 +570,19 @@ entry and key by hand.
 cargo test --locked -p stillwatch-directory a_real_directory -- --ignored --nocapture
 cargo test --locked -p stillwatch-directory real_record -- --ignored --nocapture
 cargo test --locked -p stillwatch-storage creates_and_reopens -- --ignored --nocapture
+cargo test --locked -p stillwatch-storage without_a_record -- --ignored --nocapture
 ```
 
-The storage test also verifies its database in new processes that are given only
-the generated name. It starts them itself, as the ignored test
+The first storage test also verifies its database in new processes that are given
+only the generated name. It starts them itself, as the ignored test
 `reopens_a_real_database_by_name`, which does nothing when run alone. This shows
 that a fresh process can verify the database after the handles used to create it
 are closed. The process that created it is still running. The test also saves one
-made-up failure, then checks that saving is refused wherever verification is.
-Restarting Windows and losing power are not tested.
+made-up failure, then checks that saving is refused wherever verification is. The
+second one stops setup just before the record is written and checks that nothing
+adopts what is left. Normal test runs also start PowerShell once, to keep a
+temporary journal mapped into memory during a save. Restarting Windows and losing
+power are not tested.
 
 To check access from a standard user account, set one or both of these variables
 to `1` first. At each pause the test prints one line, then waits for a newline or
@@ -581,11 +590,11 @@ the end of standard input before it continues and cleans up.
 
 | Variable | Line | What exists |
 | --- | --- | --- |
-| `STILLWATCH_TEST_PAUSE` | `READY sw2b-<hex digits>` | Directory test: the directory. Storage test: also `inventory.sqlite3` and `inventory.sqlite3-journal`, just before the commit. There is no key yet. |
-| `STILLWATCH_TEST_PAUSE_RECORDED` | `RECORDED sw2b-<hex digits>` | Storage test only: the directory, the finished database and the key `HKLM\SOFTWARE\sw2b-<hex digits>`. |
+| `STILLWATCH_TEST_PAUSE` | `READY sw2b-<hex digits>` | Directory test: the directory. Storage tests: also `inventory.sqlite3` and the journal that SQLite uses only for setup, just before the commit. There is no key yet. |
+| `STILLWATCH_TEST_PAUSE_RECORDED` | `RECORDED sw2b-<hex digits>` | First storage test only: the directory, the finished database, its empty journal and the key `HKLM\SOFTWARE\sw2b-<hex digits>`. |
 
-With both set, the storage test pauses twice and needs a newline for each, unless
-standard input has ended.
+With both set, the first storage test pauses twice and needs a newline for each,
+unless standard input has ended.
 
 These disposable names come from the `test-fixture` feature of
 `stillwatch-directory`. Only enable it for development dependencies.

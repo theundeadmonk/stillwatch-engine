@@ -1,5 +1,5 @@
 //! Creates and locks the protected directory that holds Stillwatch data, and
-//! remembers it together with its database file.
+//! remembers it together with its database and journal files.
 //!
 //! The directory is always `StillwatchData` at the root of the drive that
 //! Windows runs from. No function accepts a path, a name or an account.
@@ -20,8 +20,8 @@
 //!
 //! The service account cannot add folders, delete or rename the directory or
 //! the files that setup creates, or change the permissions of either. It can
-//! delete files that it creates itself, such as database journals. By default
-//! it cannot change their permissions, although an owner normally could.
+//! delete files that it creates itself. By default it cannot change their
+//! permissions, although an owner normally could.
 //!
 //! These permissions are set when each object is created and never changed. Every
 //! check requires exactly the expected owner and grants. A directory or key from
@@ -32,9 +32,10 @@
 //!
 //! Setup ends by writing one registry value, `Identity` in the new key
 //! `HKLM\SOFTWARE\StillwatchData`. It holds the volume and the file system's
-//! identities of the directory and the file. [`open_recorded`] needs nothing
-//! else, so it works in a later process. The record is written once and never
-//! updated or deleted.
+//! identities of the directory, the database and the database's journal.
+//! [`open_recorded`] needs nothing else, so it works in a later process. The
+//! record is written once and never updated or deleted. A record from an earlier
+//! build, which had no journal, is refused and left as it was.
 //!
 //! # Caller obligations
 //!
@@ -50,7 +51,7 @@
 //!
 //! 1. Have exclusive control of the installation, and establish that the service
 //!    name is unused and that no process or token can still act as its account.
-//! 2. Create the directory and the file, publish the record and finish every
+//! 2. Create the directory and both files, publish the record and finish every
 //!    elevated check, including any after [`Error::RecordUnconfirmed`].
 //! 3. Only then register or start the service.
 //!
@@ -171,7 +172,8 @@ pub enum Error {
     /// The file is not a regular file on this volume with one name and exactly
     /// the owner and permissions of a file that setup creates in the directory.
     FileNotProtected,
-    /// The file is protected but is not the recorded one.
+    /// The file is protected but is not the recorded one. When publishing, both
+    /// files are the same one.
     FileMismatch,
     /// There is no identity record.
     RecordAbsent,
@@ -258,19 +260,23 @@ impl Setup {
         self.directory.protected_file_id(file).map(drop)
     }
 
-    /// Checks the file again, then records it and the directory for
-    /// [`open_recorded`]. This is the last step of setup, once the file's
-    /// contents are complete.
+    /// Checks both files again, then records them and the directory for
+    /// [`open_recorded`]. This is the last step of setup, once the contents of
+    /// both are complete.
     ///
-    /// `file` must be the handle that has been open since the file was created
-    /// in this directory. It is closed before the directory is unlocked.
-    pub fn publish(self, file: File) -> Result<(), Error> {
+    /// Each must be the handle that has been open since the file was created in
+    /// this directory. They are closed before the directory is unlocked.
+    pub fn publish(self, database: File, journal: File) -> Result<(), Error> {
         let directory = &self.directory.id;
         let record = Record {
             volume: directory.volume,
             directory: directory.file,
-            file: self.directory.protected_file_id(&file)?.file,
+            database: self.directory.protected_file_id(&database)?.file,
+            journal: self.directory.protected_file_id(&journal)?.file,
         };
+        if record.database == record.journal {
+            return Err(Error::FileMismatch);
+        }
         record::publish(&self.leaf, &record)
     }
 }
@@ -278,7 +284,8 @@ impl Setup {
 /// The recorded directory, held locked.
 pub struct RecordedDirectory {
     directory: DirectoryLock,
-    file: EntryId,
+    database: EntryId,
+    journal: EntryId,
 }
 
 impl RecordedDirectory {
@@ -287,11 +294,20 @@ impl RecordedDirectory {
         &self.directory.path
     }
 
-    /// Checks that an open file is still protected and is the recorded one.
+    /// Checks that an open file is still protected and is the recorded database.
     ///
     /// `file` needs read access. Call this before trusting anything in it.
-    pub fn check_file(&self, file: &File) -> Result<(), Error> {
-        if self.directory.protected_file_id(file)? == self.file {
+    pub fn check_database(&self, file: &File) -> Result<(), Error> {
+        self.check_file(file, &self.database)
+    }
+
+    /// Does the same for the recorded journal.
+    pub fn check_journal(&self, file: &File) -> Result<(), Error> {
+        self.check_file(file, &self.journal)
+    }
+
+    fn check_file(&self, file: &File, expected: &EntryId) -> Result<(), Error> {
+        if self.directory.protected_file_id(file)? == *expected {
             Ok(())
         } else {
             Err(Error::FileMismatch)
@@ -343,7 +359,8 @@ fn open_by_record(leaf: &str) -> Result<RecordedDirectory, Error> {
     let record = record::read(leaf)?;
     Ok(RecordedDirectory {
         directory: lock(leaf, &record.directory())?,
-        file: record.file(),
+        database: record.database(),
+        journal: record.journal(),
     })
 }
 

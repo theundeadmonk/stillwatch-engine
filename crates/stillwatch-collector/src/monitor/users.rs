@@ -198,8 +198,10 @@ impl UserMonitor {
     ///   starts over. Only entries that are in both lists are compared. The others are
     ///   only counted, in [`UserGap::CoverageRestarted`].
     /// - If `HKEY_USERS` could not be listed to the end, nothing is removed, no first list is
-    ///   remembered and no list starts over. The user is read once more after that works
-    ///   again.
+    ///   remembered and no list starts over. As an exception to the above, an accessible user
+    ///   whose list is known and does not have to start over still gets additions and new
+    ///   versions, even if not seen in `HKEY_USERS`. The user is read once more after that
+    ///   works again.
     ///
     /// # Noticing other profiles
     ///
@@ -211,6 +213,11 @@ impl UserMonitor {
     /// - Windows was seen to report profiles that are loaded, but not reliably those that
     ///   are unloaded. A very quick replacement, or one just after the last check, can go
     ///   unnoticed. Then, differences between two profiles can be given as changes.
+    /// - If the profile or a key above `Uninstall` disappears partway through a list, the only
+    ///   sign may be [`Stop::Changed`], as for any other change to the list. Missing entries
+    ///   then have to be confirmed from the beginning. This alone does not show that the
+    ///   profile was away, so the next list does not start over. If Windows did not report a
+    ///   quick replacement either, that list is compared with the one of the old profile.
     /// - The profile of anyone else counts too. If profiles are loaded often, such as for
     ///   scheduled tasks, this reads everyone more often. Additions and removals can
     ///   then become mere counts, and removals may never be confirmed.

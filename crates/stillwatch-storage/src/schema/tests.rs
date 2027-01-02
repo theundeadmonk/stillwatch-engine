@@ -168,7 +168,7 @@ fn any_other_schema_is_refused_unchanged() {
         assert!(bytes != valid, "{name} changes the file");
         fs::write(fixture.database(), bytes).expect("write database");
         let before = snapshot(&fixture.0);
-        assert_eq!(fixture.verify(), Err(Error::Malformed), "{name}");
+        fixture.assert_refused(Error::Malformed, name);
         assert_eq!(snapshot(&fixture.0), before, "files for {name}");
     }
 }

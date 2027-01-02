@@ -1,12 +1,15 @@
-//! Creates or verifies the version 2 inventory database.
+//! Creates or verifies the version 2 inventory database, or saves in it that a
+//! pass failed.
 //!
 //! A new database has empty tables for the current software registrations,
-//! described in `src/schema.rs`. Nothing here reads or saves any.
+//! described in `src/schema.rs`. Nothing here reads or saves any. The only thing
+//! that can be saved is that listing one machine-wide source failed.
 //!
 //! The database lives in the protected directory from `stillwatch-directory`.
 //! [`create_new`] creates both and records their identities in the registry.
-//! [`verify_existing`] finds them through that record, so it works in a new
-//! process. Neither function accepts a path or an identity.
+//! [`verify_existing`] and [`record_enumeration_failure`] find them through that
+//! record, so they work in a new process. No function accepts a path or an
+//! identity.
 //!
 //! # Caller obligations
 //!
@@ -16,8 +19,9 @@
 //! from other privileged programs. The process token must not change either,
 //! because it decides who owns the files that SQLite creates.
 //!
-//! Trusted, elevated setup code may use both functions, but only during a known
-//! first installation and before the `StillwatchWriter` service is registered.
+//! Trusted, elevated setup code may use [`create_new`] and [`verify_existing`],
+//! but only during a known first installation and before the `StillwatchWriter`
+//! service is registered. It must never save anything.
 //! The service's account can write to the database and add files next to it as
 //! soon as they exist. Setup must first establish that nothing can act as that
 //! account, then finish creation and any verification before it registers the
@@ -27,7 +31,8 @@
 //! untrusted input, even if it is now stopped. Elevated code must never open them
 //! with SQLite again, so it must not call [`verify_existing`] either. From then
 //! on only the service may call it, after checking that its own token is the
-//! restricted one it should have. `stillwatch-writer` does that.
+//! restricted one it should have. `stillwatch-writer` does that. The same is
+//! always required for [`record_enumeration_failure`], which no program calls yet.
 //!
 //! None of this is checked here.
 //!
@@ -35,20 +40,23 @@
 //!
 //! Each call locks the directory, then opens the database file, checks its type,
 //! links, volume, owner and permissions, and keeps it open while SQLite uses it.
-//! Verification also compares the directory and the open file with the record.
-//! Only then is anything read or written. The directory stays locked until
+//! Verifying and saving also compare the directory and the open file with the
+//! record. Only then is anything read or written. The directory stays locked until
 //! SQLite and the file are closed. Temporary storage stays in memory.
 //!
 //! The record is written last, after SQLite has committed and closed the
 //! database. Until then, verification reports that there is no record.
 //!
+//! A save checks the contents, compares the revision and makes its change in one
+//! transaction, so nothing can come in between.
+//!
 //! # Concurrency
 //!
 //! Calls never wait for the directory or overlap in it. While another call is
-//! running, verification reports [`Error::Busy`], or a missing or incomplete
-//! record if that call is setup. A second setup is always refused. The record is
-//! checked first, then the directory, leftover journals, the file and its
-//! contents. Only the first problem is reported.
+//! running, verifying and saving report [`Error::Busy`], or a missing or
+//! incomplete record if that call is setup. A second setup is always refused. The
+//! record is checked first, then the directory, leftover journals, the file and
+//! its contents. Only the first problem is reported.
 //!
 //! # Limits
 //!
@@ -58,6 +66,13 @@
 //!   place, an older copy restored over the same file, or earlier or offline
 //!   tampering. It says nothing about what the service account does later.
 //! - Any other version is refused and left as it is, whether older or newer.
+//! - A failed save can leave a journal. So can losing power, even soon after a
+//!   successful save, because Windows may not have finished deleting the journal
+//!   on the disk. That save can then be lost. Every later call refuses any
+//!   journal and leaves it alone. There is no recovery yet, so no program may
+//!   save anything before there is.
+//! - A revision only orders the saves of one source. It cannot tell a caller
+//!   that restarted whether its last, unconfirmed save was kept.
 //! - Holding the directory and file open blocks ordinary renames and deletion.
 //!   It does not block POSIX-style renames, handles that were already open,
 //!   hard links or other changes made by administrators or SYSTEM.
@@ -73,6 +88,7 @@
 
 #![forbid(unsafe_code)]
 
+mod save;
 mod schema;
 #[cfg(test)]
 mod tests;
@@ -84,9 +100,10 @@ use std::os::windows::fs::OpenOptionsExt;
 use std::time::Duration;
 
 use rusqlite::config::DbConfig;
-use rusqlite::{Connection, ErrorCode, OpenFlags, TransactionBehavior};
+use rusqlite::{Connection, ErrorCode, OpenFlags, Transaction, TransactionBehavior};
 use stillwatch_directory::{RecordedDirectory, Setup, begin_setup, open_recorded};
 
+pub use save::{EnumerationFailure, MachineSource, SaveError, record_enumeration_failure};
 use schema::Object;
 
 const FILE_NAME: &str = "inventory.sqlite3";
@@ -138,7 +155,7 @@ pub enum Error {
     /// encoding this build does not support.
     Unsupported,
     /// Not a SQLite database, damaged, or with missing, changed or unexpected
-    /// schema objects.
+    /// schema objects. When saving, also a revision that cannot be continued.
     Malformed,
     /// Another call is using the directory, or another program is using the
     /// directory or the database in a conflicting way.
@@ -239,13 +256,8 @@ fn verify(
     directory: &str,
     check_file: impl FnOnce(&File) -> Result<(), stillwatch_directory::Error>,
 ) -> Result<(), Error> {
-    let path = database_path(directory);
-    refuse_sidecars(&path)?;
-    let file = open_file(&path, &mut OpenOptions::new())?;
-    check_file(&file).map_err(directory_error)?;
-    check_header(&file)?;
-
-    let mut connection = open(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let access = OpenFlags::SQLITE_OPEN_READ_ONLY;
+    let (_file, mut connection) = open_existing(directory, check_file, access)?;
     let result = connection
         .transaction()
         .map_err(sqlite_error)
@@ -253,6 +265,25 @@ fn verify(
             check_contents(&transaction, APPLICATION_ID, USER_VERSION, schema::OBJECTS)
         });
     result.and(close(connection))
+}
+
+/// Checks the file before SQLite opens it. The caller must close the connection
+/// before it drops the file, which pins the name until then.
+///
+/// `directory` has the same requirements as in [`create`], and `access` as in
+/// [`open`].
+fn open_existing(
+    directory: &str,
+    check_file: impl FnOnce(&File) -> Result<(), stillwatch_directory::Error>,
+    access: OpenFlags,
+) -> Result<(File, Connection), Error> {
+    let path = database_path(directory);
+    refuse_sidecars(&path)?;
+    let file = open_file(&path, &mut OpenOptions::new())?;
+    check_file(&file).map_err(directory_error)?;
+    check_header(&file)?;
+    let connection = open(&path, access)?;
+    Ok((file, connection))
 }
 
 fn database_path(directory: &str) -> String {
@@ -353,15 +384,18 @@ fn close(connection: Connection) -> Result<(), Error> {
     connection.close().map_err(|(_, error)| sqlite_error(error))
 }
 
-fn initialize(connection: &mut Connection) -> Result<(), Error> {
+fn begin_writing(connection: &mut Connection) -> Result<Transaction<'_>, Error> {
     // SQLite silently falls back to read-only when it cannot open for writing.
     if connection.is_readonly("main").map_err(sqlite_error)? {
         return Err(Error::Io(io::ErrorKind::PermissionDenied));
     }
-
-    let transaction = connection
+    connection
         .transaction_with_behavior(TransactionBehavior::Immediate)
-        .map_err(sqlite_error)?;
+        .map_err(sqlite_error)
+}
+
+fn initialize(connection: &mut Connection) -> Result<(), Error> {
+    let transaction = begin_writing(connection)?;
     check_contents(&transaction, 0, 0, &[])?;
     schema::create(&transaction).map_err(sqlite_error)?;
     transaction

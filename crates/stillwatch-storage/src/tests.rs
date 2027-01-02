@@ -16,9 +16,18 @@ use stillwatch_directory::fixture::{
     Fixture as DirectoryFixture, open_recorded, pause_after_recording, pause_if_requested,
 };
 
-use super::{Error, FILE_NAME, TEMP_STORE_MEMORY};
+use super::{EnumerationFailure, Error, FILE_NAME, MachineSource, SaveError, TEMP_STORE_MEMORY};
 
 const JOURNAL_NAME: &str = "inventory.sqlite3-journal";
+
+/// The first save for a source that has none yet.
+pub const FIRST_FAILURE: EnumerationFailure = EnumerationFailure {
+    source: MachineSource::Registry64,
+    expected_revision: 0,
+    attempted: 100,
+    error: 5,
+    has_gaps: false,
+};
 
 type Files = BTreeMap<OsString, Vec<u8>>;
 
@@ -76,6 +85,17 @@ impl Fixture {
 
     pub fn verify(&self) -> Result<(), Error> {
         super::verify(self.path(), |_| Ok(()))
+    }
+
+    pub fn save(&self, failure: EnumerationFailure) -> Result<i64, SaveError> {
+        super::save::save(self.path(), |_| Ok(()), failure)
+    }
+
+    /// Verifying and saving must both fail in this way.
+    pub fn assert_refused(&self, expected: Error, name: &str) {
+        assert_eq!(self.verify(), Err(expected), "verify: {name}");
+        let refused = Err(SaveError::NotSaved(expected));
+        assert_eq!(self.save(FIRST_FAILURE), refused, "save: {name}");
     }
 }
 
@@ -142,7 +162,7 @@ fn creates_once_and_verifies() {
 #[test]
 fn missing_database_stays_missing() {
     let fixture = Fixture::new("missing");
-    assert_eq!(fixture.verify(), Err(Error::Absent));
+    fixture.assert_refused(Error::Absent, "missing");
     assert!(snapshot(&fixture.0).is_empty());
 }
 
@@ -258,7 +278,7 @@ fn refused_files_are_unchanged() {
         fs::write(fixture.database(), bytes).expect("write database");
         let before = snapshot(&fixture.0);
 
-        assert_eq!(fixture.verify(), Err(expected), "verify {name}");
+        fixture.assert_refused(expected, name);
         assert_eq!(
             fixture.create(),
             Err(Error::AlreadyExists),
@@ -283,7 +303,7 @@ fn sidecars_are_preserved() {
             }
             let before = snapshot(&fixture.0);
             assert_eq!(fixture.create(), Err(Error::SidecarPresent));
-            assert_eq!(fixture.verify(), Err(Error::SidecarPresent));
+            fixture.assert_refused(Error::SidecarPresent, suffix);
             assert_eq!(snapshot(&fixture.0), before, "files for {suffix}");
         }
     }
@@ -311,7 +331,7 @@ fn locked_database_is_busy_until_released() {
     let connection = Connection::open(fixture.database()).expect("open database");
 
     connection.execute_batch("BEGIN EXCLUSIVE").expect("lock");
-    assert_eq!(fixture.verify(), Err(Error::Busy));
+    fixture.assert_refused(Error::Busy, "locked");
 
     connection.execute_batch("ROLLBACK").expect("unlock");
     assert_eq!(fixture.verify(), Ok(()));
@@ -342,6 +362,8 @@ fn directory_and_record_failures_are_reported() {
     ] {
         assert_eq!(super::set_up(Err(failure)), Err(expected));
         assert_eq!(super::verify_recorded(Err(failure)), Err(expected));
+        let saved = super::save::save_recorded(Err(failure), FIRST_FAILURE);
+        assert_eq!(saved, Err(SaveError::NotSaved(expected)));
     }
 }
 
@@ -377,6 +399,10 @@ impl ProtectedFixture {
         super::verify_recorded(self.0.open_recorded())
     }
 
+    fn save(&self) -> Result<i64, SaveError> {
+        super::save::save_recorded(self.0.open_recorded(), FIRST_FAILURE)
+    }
+
     /// Verifies in a new process that is given only the name.
     fn verify_in_new_process(&self) -> String {
         let output = Command::new(env::current_exe().expect("find test executable"))
@@ -401,6 +427,8 @@ impl ProtectedFixture {
         let setup = Err(Error::Directory(setup));
         assert_eq!(self.create(), setup, "create: {name}");
         assert_eq!(self.verify(), Err(verify), "verify: {name}");
+        let save = Err(SaveError::NotSaved(verify));
+        assert_eq!(self.save(), save, "save: {name}");
         assert_eq!(snapshot(path), before, "files: {name}");
     }
 }
@@ -436,6 +464,14 @@ fn creates_and_reopens_a_real_database() {
     pause_after_recording(fixture.0.leaf());
     assert_eq!(fixture.verify_in_new_process(), "Ok(())");
     assert_eq!(fixture.verify(), Ok(()));
+
+    assert_eq!(fixture.save(), Ok(1));
+    let saved = snapshot(directory);
+    assert_eq!(saved.keys().collect::<Vec<_>>(), [FILE_NAME]);
+    assert!(saved != valid);
+    assert_eq!(fixture.save(), Err(SaveError::Conflict { current: 1 }));
+    assert_eq!(snapshot(directory), saved);
+    assert_eq!(fixture.verify_in_new_process(), "Ok(())");
 
     let refused = |verify, name| {
         fixture.assert_refused(DirectoryError::RecordExists, verify, name);

@@ -8,6 +8,7 @@ use std::sync::LazyLock;
 use stillwatch_directory::Error as DirectoryError;
 
 use super::{JOURNAL_MAGIC, MAX_DATABASE_LEN, MAX_JOURNAL_LEN, RECORD_LEN, SECTOR_SIZE, recover};
+use crate::save::Request;
 use crate::save::tests::save_mapped;
 use crate::tests::{FIRST_FAILURE, Fixture, altered_database, snapshot};
 use crate::{EnumerationFailure, Error, MachineSource, begin_writing};
@@ -372,14 +373,16 @@ fn saving_never_makes_the_database_larger() {
             MachineSource::Registry32,
             MachineSource::WindowsInstaller,
         ] {
-            let failure = EnumerationFailure {
+            let request = Request {
                 source,
                 expected_revision,
-                attempted: i64::MIN,
-                error: u32::MAX,
-                has_gaps: true,
+                failure: EnumerationFailure {
+                    attempted: i64::MIN,
+                    error: u32::MAX,
+                    has_gaps: true,
+                },
             };
-            assert_eq!(fixture.save(failure), Ok(expected_revision + 1));
+            assert_eq!(fixture.save(request), Ok(expected_revision + 1));
             assert_eq!(read(&fixture).0.len(), length, "{source:?}");
         }
         // The largest values that there is room for.

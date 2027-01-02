@@ -12,7 +12,7 @@ use rusqlite::types::Value;
 use rusqlite::{Connection, ffi};
 use stillwatch_directory::Error as DirectoryError;
 
-use super::{EnumerationFailure, MachineSource, SaveError, keep_journal, save, stage};
+use super::{EnumerationFailure, MachineSource, Request, SaveError, keep_journal, save, stage};
 use crate::tests::{FIRST_FAILURE, Fixture, altered_database, snapshot};
 use crate::{Error, begin_writing};
 
@@ -25,9 +25,15 @@ const TABLES: [&str; 6] = [
     "msi_property",
 ];
 
-const MACHINE_SCOPE: &str = "SELECT kind, sid, revision, confirmed, confirmed_at,
+pub const MACHINE_SCOPE: &str = "SELECT kind, sid, revision, confirmed, confirmed_at,
     attempted, outcome, key_failure, error, has_gaps, uncertainty
     FROM scope WHERE sid = '' ORDER BY kind";
+
+pub const FIRST_ATTEMPT: EnumerationFailure = EnumerationFailure {
+    attempted: 100,
+    error: 5,
+    has_gaps: false,
+};
 
 /// Gets in the way of this connection's journal until the result is dropped.
 type Obstruct = fn(&Connection) -> Box<dyn Any>;
@@ -110,6 +116,24 @@ pub fn save_mapped(fixture: &Fixture) -> Box<dyn Any> {
     save_obstructed(fixture, map, Error::SidecarPresent)
 }
 
+/// Saves while the journal is mapped, then releases it.
+pub fn save_while_mapped(fixture: &Fixture, request: Request) -> Result<i64, SaveError> {
+    OBSTRUCT.set(Some(map));
+    let result = fixture.save(request);
+    drop(OBSTRUCTION.take().expect("obstruction"));
+    result
+}
+
+/// Saves, but the last check of the journal fails.
+pub fn save_then_fail_check(fixture: &Fixture, request: Request) -> Result<i64, SaveError> {
+    let is_first = Cell::new(true);
+    let check_journal = |_: &fs::File| match is_first.replace(false) {
+        true => Ok(()),
+        false => Err(DirectoryError::FileNotProtected),
+    };
+    save(fixture.path(), |_| Ok(()), check_journal, request)
+}
+
 /// The save must be unconfirmed because of `expected`.
 fn save_obstructed(fixture: &Fixture, obstruct: Obstruct, expected: Error) -> Box<dyn Any> {
     OBSTRUCT.set(Some(obstruct));
@@ -118,7 +142,7 @@ fn save_obstructed(fixture: &Fixture, obstruct: Obstruct, expected: Error) -> Bo
     OBSTRUCTION.take().expect("obstruction")
 }
 
-fn rows(connection: &Connection, sql: &str) -> Vec<Vec<Value>> {
+pub fn rows(connection: &Connection, sql: &str) -> Vec<Vec<Value>> {
     let mut statement = connection.prepare(sql).expect("prepare query");
     let columns = statement.column_count();
     statement
@@ -128,7 +152,7 @@ fn rows(connection: &Connection, sql: &str) -> Vec<Vec<Value>> {
 }
 
 /// A machine scope without a key failure, in the order of [`MACHINE_SCOPE`].
-fn scope(
+pub fn scope(
     kind: &str,
     revision: i64,
     confirmed: Option<(i64, i64)>,
@@ -159,14 +183,16 @@ fn first_failures_are_saved_for_each_source() {
         (MachineSource::Registry32, 200, 5, false),
         (MachineSource::WindowsInstaller, 300, 1610, true),
     ] {
-        let failure = EnumerationFailure {
+        let request = Request {
             source,
             expected_revision: 0,
-            attempted,
-            error,
-            has_gaps,
+            failure: EnumerationFailure {
+                attempted,
+                error,
+                has_gaps,
+            },
         };
-        assert_eq!(fixture.save(failure), Ok(1), "{source:?}");
+        assert_eq!(fixture.save(request), Ok(1), "{source:?}");
     }
 
     assert_eq!(fixture.verify(), Ok(()));
@@ -223,14 +249,16 @@ fn a_failure_keeps_everything_known_before() {
     assert!(before.iter().all(|rows| !rows.is_empty()));
 
     // The clock went back to before the last confirmed list.
-    let failure = EnumerationFailure {
+    let request = Request {
         source: MachineSource::Registry64,
         expected_revision: 7,
-        attempted: 50,
-        error: 234,
-        has_gaps: true,
+        failure: EnumerationFailure {
+            attempted: 50,
+            error: 234,
+            has_gaps: true,
+        },
     };
-    assert_eq!(fixture.save(failure), Ok(8));
+    assert_eq!(fixture.save(request), Ok(8));
 
     assert_eq!(others(), before);
     let saved = rows(&fixture.open(), MACHINE_SCOPE);
@@ -243,7 +271,7 @@ fn only_the_expected_revision_is_replaced() {
     let fixture = Fixture::new("save-order");
     fixture.create().expect("create database");
     let save = |expected_revision| {
-        fixture.save(EnumerationFailure {
+        fixture.save(Request {
             expected_revision,
             ..FIRST_FAILURE
         })
@@ -295,12 +323,12 @@ fn unusable_progress_is_refused_unchanged() {
         );
         fixture.write(&bytes);
         let before = snapshot(&fixture.0);
-        let failure = EnumerationFailure {
+        let request = Request {
             expected_revision: revision,
             ..FIRST_FAILURE
         };
         let refused = Err(SaveError::NotSaved(expected));
-        assert_eq!(fixture.save(failure), refused, "{revision}, {uncertainty}");
+        assert_eq!(fixture.save(request), refused, "{revision}, {uncertainty}");
         assert_eq!(snapshot(&fixture.0), before, "{revision}, {uncertainty}");
     }
 }
@@ -359,13 +387,7 @@ fn a_save_that_leaves_its_journal_is_unconfirmed() {
 fn a_journal_that_fails_its_last_check_is_unconfirmed() {
     let fixture = Fixture::new("save-check");
     fixture.create().expect("create database");
-    let is_first = Cell::new(true);
-    let check_journal = |_: &fs::File| match is_first.replace(false) {
-        true => Ok(()),
-        false => Err(DirectoryError::FileNotProtected),
-    };
-    let path = fixture.path();
-    let result = save(path, |_| Ok(()), check_journal, FIRST_FAILURE);
+    let result = save_then_fail_check(&fixture, FIRST_FAILURE);
     let unconfirmed = Err(SaveError::Unconfirmed(Error::UnprotectedFile));
     assert_eq!(result, unconfirmed);
     // It was saved this time, but the caller could not know.

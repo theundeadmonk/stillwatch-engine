@@ -13,7 +13,7 @@ use std::io::{Read, Seek};
 
 use rusqlite::types::ValueRef;
 use rusqlite::{Connection, OpenFlags};
-use stillwatch_directory::{RecordedDirectory, open_recorded};
+use stillwatch_directory::RecordedDirectory;
 
 use crate::save::keep_journal;
 use crate::{
@@ -46,34 +46,6 @@ enum Leftover {
     Unsynced,
     /// The database may have been changed, and the journal undoes that.
     Synced,
-}
-
-/// Undoes a save that was interrupted, if the journal shows one, then checks the
-/// whole database and that the journal is empty. Without an interrupted save,
-/// this only checks.
-///
-/// This only recovers from a process that ended, or from a journal that Windows
-/// could not empty, during [`record_enumeration_failure`]. An unfamiliar journal,
-/// or a database whose length changed, is refused and left as it is. SQLite
-/// itself restores the database. Neither file is ever replaced or deleted.
-///
-/// Success says nothing about which saves lasted. An earlier save that was
-/// unconfirmed may have been kept or undone.
-///
-/// **After any error, the caller must stop using the database, even if the journal
-/// is empty now and [`verify_existing`] would succeed.** Recovery may already have
-/// changed the database or emptied the journal, and only this function finds
-/// damage inside the tables. It checks everything again each time, so only its
-/// success ends this. Do not call it in a loop.
-///
-/// The caller must meet the [caller obligations](crate#caller-obligations).
-/// Only the service may call this, after checking its own token. Setup and
-/// other elevated programs must not. No program calls it yet.
-///
-/// [`record_enumeration_failure`]: crate::record_enumeration_failure
-/// [`verify_existing`]: crate::verify_existing
-pub fn recover_existing() -> Result<(), Error> {
-    recover_recorded(open_recorded())
 }
 
 /// Holds the lock until [`recover`] has closed everything.

@@ -15,7 +15,7 @@ mod tests;
 
 /// Both views share these keys, so they are read once. Every key on the way is
 /// still opened in the same view.
-const VIEW: View = View::Bits64;
+pub(crate) const VIEW: View = View::Bits64;
 
 /// How many entries [`fingerprint`] looks at before it closes the keys for a moment.
 const CHUNK: u32 = 64;
@@ -92,7 +92,12 @@ pub fn read_user_registrations(
 
 /// Opens one key at a time, so that a link is noticed at every level. Only the
 /// last stays open.
-fn open_list(root: &Key, profile: &str, ancestors: &[&str], leaf: &str) -> Result<Key, Stop> {
+pub(crate) fn open_list(
+    root: &Key,
+    profile: &str,
+    ancestors: &[&str],
+    leaf: &str,
+) -> Result<Key, Stop> {
     let open = |parent: &Key, name, access| Key::open(Some(parent), &utf16(name), VIEW, access);
     let mut key = open(root, profile, sys::READ_VALUES).map_err(Stop::Profile)?;
     for name in ancestors {

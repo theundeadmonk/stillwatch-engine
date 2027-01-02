@@ -1,5 +1,6 @@
 //! Compares the passes of [`MachineMonitor`](super::MachineMonitor) over the same view.
-//! Only names and versions are kept, and only in memory.
+//! Only names and versions are kept, and only in memory. What does not depend on the view
+//! is also used to compare the passes over one user.
 
 use std::cmp::Ordering;
 use std::mem;
@@ -23,9 +24,9 @@ const RECHECK: Duration = Duration::from_secs(60);
 const MAX_VERSION: usize = 512;
 /// What each entry costs besides its text. While arrays grow or are merged, an entry has
 /// up to three places. The rest is for the merge step and the allocations of its text.
-const ROW_COST: usize = 4 * size_of::<Row>();
+pub const ROW_COST: usize = 4 * size_of::<Row>();
 /// What a list costs even without entries. The smallest array has four places.
-const LIST_COST: usize = 4 * size_of::<Row>();
+pub const LIST_COST: usize = 4 * size_of::<Row>();
 
 /// What [`MachineMonitor::run_with_changes`](super::MachineMonitor::run_with_changes)
 /// gives, one at a time. Not `Debug`, because it can be private.
@@ -87,7 +88,7 @@ pub struct MachineGap {
 /// What could not be compared. Not `Debug`, because it can be private.
 #[derive(Clone, PartialEq, Eq)]
 pub enum GapKind {
-    /// The entries of this view do not fit the budget. This many were known before and
+    /// The entries of this view or user do not fit the budget. This many were known before and
     /// are now forgotten, which does not mean that they were removed.
     Budget { forgotten: usize },
     /// The pass had an empty name or one name twice, or Windows could not compare the
@@ -156,10 +157,15 @@ impl System for Live<'_> {
 
 /// Whether one exact key is there.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Presence {
+pub enum Presence {
     Present,
     Missing,
     Unknown,
+    /// Only for users: the whole list is missing below its parents, which tells nothing
+    /// about any entry.
+    NoList,
+    /// Only for users: the list that is there now may not be the one that is known.
+    Lost,
 }
 
 /// Opens every key on the way again and keeps none of them.
@@ -174,7 +180,7 @@ fn look_up(ancestors: &[&str], leaf: &str, view: View, name: &[u16]) -> Presence
 }
 
 /// `opened` is for the key itself, below a parent that was opened.
-fn presence(opened: Result<(), KeyFailure>) -> Presence {
+pub fn presence(opened: Result<(), KeyFailure>) -> Presence {
     match opened {
         Ok(()) => Presence::Present,
         Err(KeyFailure::Missing) => Presence::Missing,
@@ -183,7 +189,7 @@ fn presence(opened: Result<(), KeyFailure>) -> Presence {
 }
 
 /// What is known about one entry.
-struct Row {
+pub struct Row {
     name: Box<[u16]>,
     /// The last usable one.
     version: Option<Box<[u16]>>,
@@ -203,12 +209,12 @@ impl Row {
 }
 
 /// What a pass gave for one entry.
-struct Listed {
+pub struct Listed {
     name: Box<[u16]>,
     version: Version,
 }
 
-enum Version {
+pub enum Version {
     Usable(Box<[u16]>),
     TooLong,
     /// It is missing or not valid text.
@@ -270,22 +276,22 @@ impl Version {
 
 /// Why a whole pass cannot be compared.
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum Obstacle {
+pub enum Obstacle {
     Budget,
     Names,
 }
 
 /// The pass in progress.
-struct Pass {
+pub struct Pass {
     began: Instant,
-    ended: Instant,
+    pub ended: Instant,
     cost: usize,
     /// Nothing more is kept after the first obstacle.
     listed: Result<Vec<Listed>, Obstacle>,
 }
 
 impl Pass {
-    fn new(now: Instant, budget: usize) -> Self {
+    pub fn new(now: Instant, budget: usize) -> Self {
         Self {
             began: now,
             ended: now,
@@ -298,7 +304,7 @@ impl Pass {
         }
     }
 
-    fn add(&mut self, registration: &Registration, budget: usize) {
+    pub fn add(&mut self, registration: &Registration, budget: usize) {
         let Ok(listed) = &mut self.listed else {
             return;
         };
@@ -327,21 +333,21 @@ fn add_cost(total: usize, name: &[u16], version: Option<&[u16]>) -> Option<usize
     total.checked_add(ROW_COST)?.checked_add(text)
 }
 
-/// What is known about one view.
+/// What is known about one view or one user.
 #[derive(Default)]
-struct Known {
+pub struct Known {
     /// Sorted by name. `None` until a list could be used, and after the budget was
     /// exceeded.
-    rows: Option<Vec<Row>>,
+    pub rows: Option<Vec<Row>>,
     /// Any entry was ever given, even by a pass that could not be used.
-    had_entries: bool,
+    pub had_entries: bool,
     /// What kept the last pass that reached the end from being compared.
     obstacle: Option<Obstacle>,
 }
 
 impl Known {
     /// Starts over with every entry that is missing.
-    fn cancel_missing(&mut self) {
+    pub fn cancel_missing(&mut self) {
         for row in self.rows.iter_mut().flatten() {
             row.missed_at = None;
         }
@@ -478,10 +484,275 @@ fn is_ascending(listed: &[Listed], compare: &impl Compare) -> Option<bool> {
     Some(true)
 }
 
+/// What the lists of one view or one user are compared with.
+pub trait Host {
+    fn is_stopped(&self) -> Result<bool, u32>;
+    fn compare(&self, first: &[u16], second: &[u16]) -> Option<Ordering>;
+    /// Only for names that [`sys::can_open`].
+    fn look_up(&mut self, name: &[u16]) -> Presence;
+    fn change(&mut self, key_name: Vec<u16>, kind: ChangeKind);
+    fn gap(&mut self, kind: GapKind);
+
+    /// Asked right before each change, gap and look at a key. This also covers a stop
+    /// during the one before, or while sorting and matching. After the last of them, the
+    /// monitor asks before it goes on.
+    fn go_on(&self) -> Result<(), Halt> {
+        Halt::check(self.is_stopped())
+    }
+}
+
 /// Why nothing more is compared or given.
-enum Halt {
+pub enum Halt {
     Stopped,
     Failed(u32),
+}
+
+impl Halt {
+    pub fn check(is_stopped: Result<bool, u32>) -> Result<(), Self> {
+        match is_stopped {
+            Ok(false) => Ok(()),
+            Ok(true) => Err(Self::Stopped),
+            Err(code) => Err(Self::Failed(code)),
+        }
+    }
+}
+
+/// A list that fits and how it matches what is known.
+pub struct Planned {
+    began: Instant,
+    ended: Instant,
+    listed: Vec<Listed>,
+    /// See [`Known::plan`].
+    steps: Vec<Ordering>,
+}
+
+impl Planned {
+    /// How many entries are new, and how many known ones are missing.
+    pub fn differences(&self) -> (usize, usize) {
+        let count = |step| self.steps.iter().filter(|one| **one == step).count();
+        (count(Ordering::Greater), count(Ordering::Less))
+    }
+}
+
+/// What a known entry that is not listed means.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Absence {
+    /// It may be gone.
+    Counts,
+    /// Nothing. It is kept.
+    Ignored,
+    /// The list starts over. It is forgotten, and new entries are no additions.
+    Forgotten,
+}
+
+/// What [`Known::merge`] gives.
+pub struct Merged {
+    /// When to read again at the latest, if an entry is missing.
+    pub recheck_at: Option<Instant>,
+    /// A look at a key gave [`Presence::Lost`].
+    pub is_lost: bool,
+}
+
+impl Known {
+    /// Call this for every pass, even one that cannot be used.
+    pub fn note(&mut self, pass: &Pass) {
+        // An empty name or a full budget also comes from an entry.
+        self.had_entries |= pass
+            .listed
+            .as_ref()
+            .map_or(true, |listed| !listed.is_empty());
+    }
+
+    /// Takes a missing list for an empty one, unless any entry was ever seen.
+    pub fn start_empty(&mut self) {
+        if self.rows.is_none() && !self.had_entries {
+            self.rows = Some(Vec::new());
+        }
+    }
+
+    /// Matches a pass that reached the end with what is known. Gives `None` if it cannot
+    /// be compared, after telling why.
+    pub fn prepare(
+        &mut self,
+        pass: Pass,
+        budget: usize,
+        host: &mut impl Host,
+    ) -> Result<Option<Planned>, Halt> {
+        let planned = pass.listed.and_then(|mut listed| {
+            let compare = |first: &[u16], second: &[u16]| host.compare(first, second);
+            let steps = self.plan(&mut listed, budget, compare)?;
+            Ok((listed, steps))
+        });
+        match planned {
+            Ok((listed, steps)) => {
+                self.obstacle = None;
+                Ok(Some(Planned {
+                    began: pass.began,
+                    ended: pass.ended,
+                    listed,
+                    steps,
+                }))
+            }
+            Err(obstacle) => {
+                self.cancel_missing();
+                let is_new = self.obstacle.replace(obstacle) != Some(obstacle);
+                let kind = match obstacle {
+                    Obstacle::Budget => GapKind::Budget {
+                        forgotten: self.rows.take().map_or(0, |rows| rows.len()),
+                    },
+                    Obstacle::Names => GapKind::Names,
+                };
+                if is_new {
+                    host.go_on()?;
+                    host.gap(kind);
+                }
+                Ok(None)
+            }
+        }
+    }
+
+    /// Updates what is known and gives the differences. If this halts, all of it is lost,
+    /// which is fine because the monitor ends.
+    pub fn merge(
+        &mut self,
+        planned: Planned,
+        mut absence: Absence,
+        host: &mut impl Host,
+    ) -> Result<Merged, Halt> {
+        let Planned {
+            began,
+            ended,
+            listed,
+            steps,
+        } = planned;
+        let is_silent = self.rows.is_none() || absence == Absence::Forgotten;
+        let mut is_lost = false;
+        let mut old = self.rows.take().unwrap_or_default().into_iter();
+        let mut new = listed.into_iter();
+        let mut rows = Vec::with_capacity(steps.len());
+        for step in steps {
+            let row = if step.is_le() { old.next() } else { None };
+            let listed = if step.is_ge() { new.next() } else { None };
+            match (row, listed) {
+                (Some(mut row), None) => match absence {
+                    Absence::Counts => {
+                        let presence = miss(&mut row, began, ended, host)?;
+                        if let Some(Presence::NoList | Presence::Lost) = presence {
+                            absence = Absence::Ignored;
+                            is_lost = presence == Some(Presence::Lost);
+                        }
+                        if presence != Some(Presence::Missing) {
+                            rows.push(row);
+                        }
+                    }
+                    Absence::Ignored => rows.push(row),
+                    Absence::Forgotten => {}
+                },
+                (row, Some(listed)) => {
+                    if row.is_none() && !is_silent {
+                        host.go_on()?;
+                        host.change(listed.name.to_vec(), ChangeKind::Added);
+                    }
+                    rows.push(see(row, listed, host)?);
+                }
+                // Each step stands for at least one.
+                (None, None) => {}
+            }
+        }
+        rows.shrink_to_fit();
+        self.rows = Some(rows);
+        if absence == Absence::Ignored {
+            self.cancel_missing();
+        }
+        // One that could not be confirmed waits for a pass that comes anyway.
+        let first_missed = self
+            .rows
+            .iter()
+            .flatten()
+            .filter(|row| !row.is_unconfirmed)
+            .filter_map(|row| row.missed_at)
+            .min();
+        Ok(Merged {
+            recheck_at: first_missed.map(|missed_at| missed_at + RECHECK),
+            is_lost,
+        })
+    }
+}
+
+/// Updates an entry that was listed, or makes a new one.
+fn see(row: Option<Row>, listed: Listed, host: &mut impl Host) -> Result<Row, Halt> {
+    let Listed { name, version } = listed;
+    let (previous, was_too_long) = row.map_or((None, false), |row| (row.version, row.is_too_long));
+    let (version, is_too_long) = match version {
+        Version::Usable(current) => {
+            if let Some(previous) = previous
+                && previous != current
+            {
+                let kind = ChangeKind::VersionChanged {
+                    direction: direction(&previous, &current),
+                    previous: previous.into_vec(),
+                    current: current.to_vec(),
+                };
+                host.go_on()?;
+                host.change(name.to_vec(), kind);
+            }
+            (Some(current), false)
+        }
+        Version::TooLong => {
+            if !was_too_long {
+                let key_name = name.to_vec();
+                host.go_on()?;
+                host.gap(GapKind::Version { key_name });
+            }
+            (previous, true)
+        }
+        Version::Unusable => (previous, false),
+        Version::Unread => (previous, was_too_long),
+    };
+    Ok(Row {
+        name,
+        version,
+        missed_at: None,
+        is_unconfirmed: false,
+        is_too_long,
+    })
+}
+
+/// Updates an entry that was not listed. Gives what a look at its key found, if it was
+/// time for one. After [`Presence::Missing`] the entry is gone.
+fn miss(
+    row: &mut Row,
+    began: Instant,
+    ended: Instant,
+    host: &mut impl Host,
+) -> Result<Option<Presence>, Halt> {
+    let missed_at = *row.missed_at.get_or_insert(ended);
+    if began < missed_at + HOLD {
+        return Ok(None);
+    }
+    let presence = if sys::can_open(&row.name) {
+        host.go_on()?;
+        host.look_up(&row.name)
+    } else {
+        Presence::Unknown
+    };
+    match presence {
+        Presence::Missing => {
+            host.go_on()?;
+            host.change(row.name.to_vec(), ChangeKind::Removed);
+        }
+        Presence::Present => row.see(),
+        Presence::Unknown | Presence::NoList => {
+            row.missed_at = None;
+            if !mem::replace(&mut row.is_unconfirmed, true) {
+                let key_name = row.name.to_vec();
+                host.go_on()?;
+                host.gap(GapKind::Removal { key_name });
+            }
+        }
+        Presence::Lost => {}
+    }
+    Ok(Some(presence))
 }
 
 /// Passes all events on and compares the passes.
@@ -537,202 +808,79 @@ impl<S: System, V: FnMut(MachineUpdate)> Tracker<S, V> {
         }
     }
 
-    /// Gives when to read the view again at the latest, if an entry is missing. If this
-    /// halts, what is known about the view is lost, which is fine because the monitor
-    /// ends.
+    /// Gives when to read the view again at the latest, if an entry is missing.
     fn use_pass(
         &mut self,
         view: View,
-        mut pass: Pass,
+        pass: Pass,
         end: Result<(), Stop>,
     ) -> Result<Option<Instant>, Halt> {
+        let mut host = InView {
+            system: &self.system,
+            visit: &mut self.visit,
+            view,
+        };
         // The last callback may have stopped it. Then nothing needs to be sorted.
-        self.go_on()?;
-        let system = &self.system;
-        let compare = |first: &[u16], second: &[u16]| system.compare(first, second);
-        let index = usize::from(view == View::Bits32);
-        let known = &mut self.known[index];
-        // An empty name or a full budget also comes from an entry.
-        known.had_entries |= pass
-            .listed
-            .as_ref()
-            .map_or(true, |listed| !listed.is_empty());
+        host.go_on()?;
+        let known = &mut self.known[usize::from(view == View::Bits32)];
+        known.note(&pass);
         match end {
             Ok(()) => {}
             Err(Stop::Changed) => {
-                known.see_part(&pass, compare);
+                known.see_part(&pass, |first: &[u16], second: &[u16]| {
+                    host.compare(first, second)
+                });
                 return Ok(None);
             }
             Err(stop) => {
                 known.cancel_missing();
-                if stop == Stop::Uninstall(KeyFailure::Missing)
-                    && known.rows.is_none()
-                    && !known.had_entries
-                {
-                    known.rows = Some(Vec::new());
+                if stop == Stop::Uninstall(KeyFailure::Missing) {
+                    known.start_empty();
                 }
                 return Ok(None);
             }
         }
-
-        let planned = match &mut pass.listed {
-            Ok(listed) => known.plan(listed, self.budget, compare),
-            Err(obstacle) => Err(*obstacle),
-        };
-        let (steps, listed) = match (planned, pass.listed) {
-            (Ok(steps), Ok(listed)) => (steps, listed),
-            (Err(obstacle), _) | (_, Err(obstacle)) => {
-                known.cancel_missing();
-                let is_new = known.obstacle.replace(obstacle) != Some(obstacle);
-                let kind = match obstacle {
-                    Obstacle::Budget => GapKind::Budget {
-                        forgotten: known.rows.take().map_or(0, |rows| rows.len()),
-                    },
-                    Obstacle::Names => GapKind::Names,
-                };
-                if is_new {
-                    self.give_gap(view, kind)?;
-                }
-                return Ok(None);
+        match known.prepare(pass, self.budget, &mut host)? {
+            Some(planned) => {
+                let merged = known.merge(planned, Absence::Counts, &mut host)?;
+                Ok(merged.recheck_at)
             }
-        };
-
-        known.obstacle = None;
-        let is_first = known.rows.is_none();
-        let mut old = known.rows.take().unwrap_or_default().into_iter();
-        let mut new = listed.into_iter();
-        let mut rows = Vec::with_capacity(steps.len());
-        for step in steps {
-            let row = if step.is_le() { old.next() } else { None };
-            let listed = if step.is_ge() { new.next() } else { None };
-            match (row, listed) {
-                (Some(row), None) => {
-                    rows.extend(self.miss(view, row, pass.began, pass.ended)?);
-                }
-                (row, Some(listed)) => {
-                    if row.is_none() && !is_first {
-                        self.give_change(view, listed.name.to_vec(), ChangeKind::Added)?;
-                    }
-                    rows.push(self.see(view, row, listed)?);
-                }
-                // Each step stands for at least one.
-                (None, None) => {}
-            }
+            None => Ok(None),
         }
-        rows.shrink_to_fit();
-        // One that could not be confirmed waits for a pass that comes anyway.
-        let first_missed = rows
-            .iter()
-            .filter(|row| !row.is_unconfirmed)
-            .filter_map(|row| row.missed_at)
-            .min();
-        self.known[index].rows = Some(rows);
-        Ok(first_missed.map(|missed_at| missed_at + RECHECK))
+    }
+}
+
+/// One view of the machine.
+struct InView<'a, S, V> {
+    system: &'a S,
+    visit: &'a mut V,
+    view: View,
+}
+
+impl<S: System, V: FnMut(MachineUpdate)> Host for InView<'_, S, V> {
+    fn is_stopped(&self) -> Result<bool, u32> {
+        self.system.is_stopped()
     }
 
-    /// Updates an entry that was listed, or makes a new one.
-    fn see(&mut self, view: View, row: Option<Row>, listed: Listed) -> Result<Row, Halt> {
-        let Listed { name, version } = listed;
-        let (previous, was_too_long) =
-            row.map_or((None, false), |row| (row.version, row.is_too_long));
-        let (version, is_too_long) = match version {
-            Version::Usable(current) => {
-                if let Some(previous) = previous
-                    && previous != current
-                {
-                    let kind = ChangeKind::VersionChanged {
-                        direction: direction(&previous, &current),
-                        previous: previous.into_vec(),
-                        current: current.to_vec(),
-                    };
-                    self.give_change(view, name.to_vec(), kind)?;
-                }
-                (Some(current), false)
-            }
-            Version::TooLong => {
-                if !was_too_long {
-                    let key_name = name.to_vec();
-                    self.give_gap(view, GapKind::Version { key_name })?;
-                }
-                (previous, true)
-            }
-            Version::Unusable => (previous, false),
-            Version::Unread => (previous, was_too_long),
-        };
-        Ok(Row {
-            name,
-            version,
-            missed_at: None,
-            is_unconfirmed: false,
-            is_too_long,
-        })
+    fn compare(&self, first: &[u16], second: &[u16]) -> Option<Ordering> {
+        self.system.compare(first, second)
     }
 
-    /// Updates an entry that was not listed. Gives `None` once it is gone.
-    fn miss(
-        &mut self,
-        view: View,
-        mut row: Row,
-        began: Instant,
-        ended: Instant,
-    ) -> Result<Option<Row>, Halt> {
-        let missed_at = *row.missed_at.get_or_insert(ended);
-        if began < missed_at + HOLD {
-            return Ok(Some(row));
-        }
-        let presence = if sys::can_open(&row.name) {
-            self.go_on()?;
-            self.system.look_up(view, &row.name)
-        } else {
-            Presence::Unknown
-        };
-        match presence {
-            Presence::Missing => {
-                self.give_change(view, row.name.into_vec(), ChangeKind::Removed)?;
-                return Ok(None);
-            }
-            Presence::Present => row.see(),
-            Presence::Unknown => {
-                row.missed_at = None;
-                if !mem::replace(&mut row.is_unconfirmed, true) {
-                    let key_name = row.name.to_vec();
-                    self.give_gap(view, GapKind::Removal { key_name })?;
-                }
-            }
-        }
-        Ok(Some(row))
+    fn look_up(&mut self, name: &[u16]) -> Presence {
+        self.system.look_up(self.view, name)
     }
 
-    fn give_change(
-        &mut self,
-        view: View,
-        key_name: Vec<u16>,
-        kind: ChangeKind,
-    ) -> Result<(), Halt> {
-        self.go_on()?;
+    fn change(&mut self, key_name: Vec<u16>, kind: ChangeKind) {
         (self.visit)(MachineUpdate::Change(MachineChange {
-            view,
+            view: self.view,
             key_name,
             kind,
         }));
-        Ok(())
     }
 
-    fn give_gap(&mut self, view: View, kind: GapKind) -> Result<(), Halt> {
-        self.go_on()?;
+    fn gap(&mut self, kind: GapKind) {
+        let view = self.view;
         (self.visit)(MachineUpdate::Gap(MachineGap { view, kind }));
-        Ok(())
-    }
-
-    /// Asked right before each change, gap and look at a key. This also covers a stop
-    /// during the one before, or while sorting and matching. After the last of them, the
-    /// monitor asks before it goes on.
-    fn go_on(&self) -> Result<(), Halt> {
-        match self.system.is_stopped() {
-            Ok(false) => Ok(()),
-            Ok(true) => Err(Halt::Stopped),
-            Err(code) => Err(Halt::Failed(code)),
-        }
     }
 }
 
